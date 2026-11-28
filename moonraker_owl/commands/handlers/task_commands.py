@@ -370,7 +370,13 @@ class TaskCommandsMixin:
             # Stream download to temp file to avoid buffering large files in memory
             async with _aiohttp.ClientSession() as session:
                 async with asyncio.timeout(download_timeout):
-                    async with session.get(download_url) as response:
+                    async with session.get(download_url, allow_redirects=False) as response:
+                        if 300 <= response.status < 400:
+                            raise CommandProcessingError(
+                                "Redirects are not allowed for GCode downloads",
+                                code="redirect_not_allowed",
+                                command_id=message.command_id,
+                            )
                         if response.status >= 400:
                             detail = await response.text()
                             return {

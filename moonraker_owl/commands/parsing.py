@@ -26,6 +26,10 @@ def _parse_command(raw_payload: bytes, command_name: str) -> CommandMessage:
         raise CommandProcessingError(
             "Payload is not valid JSON", code="invalid_json"
         ) from exc
+    if not isinstance(data, dict):
+        raise CommandProcessingError(
+            "Command envelope must be a JSON object", code="invalid_payload"
+        )
 
     # $-prefix envelope: $id is the command identifier, business data in payload
     command_id = str(data.get("$id", "") or data.get("commandId", "")).strip()
@@ -36,6 +40,12 @@ def _parse_command(raw_payload: bytes, command_name: str) -> CommandMessage:
 
     # Business data lives in payload sub-object
     inner = data.get("payload", data)
+    if not isinstance(inner, dict):
+        raise CommandProcessingError(
+            "payload must be a JSON object",
+            code="invalid_payload",
+            command_id=command_id,
+        )
 
     command_field = inner.get("command") or inner.get("action") or ""
     parsed_command = (
@@ -118,7 +128,7 @@ def _resolve_identity(config: OwlConfig) -> tuple[Optional[str], str, Optional[s
     if not device_id and ":" in username:
         _, maybe_device = username.split(":", 1)
         device_id = maybe_device
-    if not tenant_id and username:
+    if not tenant_id and username and ":" in username:
         tenant_id = username.split(":", 1)[0]
 
     if not device_id:

@@ -156,8 +156,9 @@ class TelemetryConfig:
         default_factory=lambda: list(DEFAULT_TELEMETRY_EXCLUDE_FIELDS)
     )
     sensor_allowlist: List[str] = field(default_factory=list)
-    """Explicit list of sensor object names to report (in addition to core sensors).
-    When non-empty, only core sensors + these sensors are reported.
+    """Explicit list of custom sensor object names to report in addition to core sensors.
+    Empty list = core sensors only; custom sensors require explicit opt-in.
+    Denylist takes precedence over both core and allowlisted sensors.
     Example: ['temperature_sensor chamber', 'heater_generic chamber_heater']
     """
     sensor_denylist: List[str] = field(default_factory=list)
@@ -411,6 +412,7 @@ def load_config(path: Optional[Path] = None) -> OwlConfig:
         status_heartbeat_seconds=int(_get(cad_raw, "status_heartbeat_seconds", cad_defaults.status_heartbeat_seconds)),
         status_idle_interval_seconds=float(_get(cad_raw, "status_idle_interval_seconds", cad_defaults.status_idle_interval_seconds)),
         status_active_interval_seconds=float(_get(cad_raw, "status_active_interval_seconds", cad_defaults.status_active_interval_seconds)),
+        status_min_interval_seconds=float(_get(cad_raw, "status_min_interval_seconds", cad_defaults.status_min_interval_seconds)),
         sensors_min_interval_seconds=float(_get(cad_raw, "sensors_min_interval_seconds", cad_defaults.sensors_min_interval_seconds)),
         sensors_force_publish_seconds=float(_get(cad_raw, "sensors_force_publish_seconds", cad_defaults.sensors_force_publish_seconds)),
         events_max_per_second=int(_get(cad_raw, "events_max_per_second", cad_defaults.events_max_per_second)),

@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, Iterable, Optional, Set, TYPE_CHECKING
 
 from ..config import TelemetryCadenceConfig
 from ..version import __version__
-from .events import EventCollector
+from .events import EventCollector, RateLimitConfig
 from .event_types import Event, EventName, PRINT_STATE_TRANSITIONS
 from .selectors import EventsSelector, ObjectsSelector, SensorFilter, SensorsSelector, StatusSelector
 from .state_store import MoonrakerStateStore, MoonrakerStoreState
@@ -70,7 +70,13 @@ class TelemetryOrchestrator:
         self.store = MoonrakerStateStore(clock=self._clock)
         self.session_tracker = PrintSessionTracker()
         self.heater_monitor = HeaterMonitor()
-        self.events = EventCollector()
+        self.events = EventCollector(
+            rate_config=RateLimitConfig(
+                max_per_second=self._cadence.events_max_per_second,
+                max_per_minute=self._cadence.events_max_per_minute,
+                burst_size=self._cadence.events_max_per_second,
+            )
+        )
 
         self.status_selector = StatusSelector(heartbeat_seconds=heartbeat)
         self.sensors_selector = SensorsSelector(sensor_filter=sensor_filter)
@@ -128,6 +134,19 @@ class TelemetryOrchestrator:
 
         # Callback for timelapse ready (used by TimelapseUploader)
         self._on_timelapse_ready: Optional[Callable[[Dict[str, Any]], None]] = None
+
+    def update_event_rate_limits(self) -> None:
+        self.events.update_rate_config(
+            RateLimitConfig(
+                max_per_second=self._cadence.events_max_per_second,
+                max_per_minute=self._cadence.events_max_per_minute,
+                burst_size=self._cadence.events_max_per_second,
+            )
+        )
+        self.events_selector.update_rate_limits(
+            max_per_second=self._cadence.events_max_per_second,
+            max_per_minute=self._cadence.events_max_per_minute,
+        )
 
     def set_timelapse_ready_callback(
         self, callback: Optional[Callable[[Dict[str, Any]], None]]

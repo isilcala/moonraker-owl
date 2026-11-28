@@ -31,6 +31,8 @@ class MoonrakerClient(PrinterAdapter):
         reconnect_max: float = 30.0,
         outage_alert_after: int = 5,
         dispatch_timeout: float = 5.0,
+        max_thumbnail_bytes: int = 10 * 1024 * 1024,
+        max_timelapse_bytes: int = 512 * 1024 * 1024,
     ) -> None:
         self.config = config
         self.reconnect_initial = reconnect_initial
@@ -42,6 +44,8 @@ class MoonrakerClient(PrinterAdapter):
         # Per-callback timeout in the websocket dispatch loop so a single slow
         # handler cannot stall the whole telemetry pump.
         self._dispatch_timeout = max(0.1, dispatch_timeout)
+        self._max_thumbnail_bytes = max_thumbnail_bytes
+        self._max_timelapse_bytes = max_timelapse_bytes
 
         self._base_url = self.config.url.rstrip("/")
         self._headers = {}
@@ -289,7 +293,7 @@ class MoonrakerClient(PrinterAdapter):
                 for key, value in objects.items()
             }
 
-    async def execute_print_action(self, action: str) -> None:
+    async def execute_print_action(self, action: str, timeout: float = 10.0) -> None:
         """Invoke pause/resume/cancel actions on Moonraker."""
 
         action_normalized = action.strip().lower()
@@ -305,14 +309,15 @@ class MoonrakerClient(PrinterAdapter):
         session = await self._ensure_session()
         url = f"{self._base_url}/printer/print/{endpoint}"
 
-        async with session.post(url, headers=self._headers) as response:
-            if response.status >= 400:
-                detail = self._redact((await response.text()).strip())
-                raise RuntimeError(
-                    f"Moonraker action '{action_normalized}' failed with status {response.status}: {detail}"
-                )
+        async with asyncio.timeout(timeout):
+            async with session.post(url, headers=self._headers) as response:
+                if response.status >= 400:
+                    detail = self._redact((await response.text()).strip())
+                    raise RuntimeError(
+                        f"Moonraker action '{action_normalized}' failed with status {response.status}: {detail}"
+                    )
 
-    async def emergency_stop(self) -> None:
+    async def emergency_stop(self, timeout: float = 10.0) -> None:
         """Execute emergency stop on the printer.
 
         This calls the Moonraker emergency_stop endpoint which immediately
@@ -321,14 +326,15 @@ class MoonrakerClient(PrinterAdapter):
         session = await self._ensure_session()
         url = f"{self._base_url}/printer/emergency_stop"
 
-        async with session.post(url, headers=self._headers) as response:
-            if response.status >= 400:
-                detail = self._redact((await response.text()).strip())
-                raise RuntimeError(
-                    f"Emergency stop failed with status {response.status}: {detail}"
-                )
+        async with asyncio.timeout(timeout):
+            async with session.post(url, headers=self._headers) as response:
+                if response.status >= 400:
+                    detail = self._redact((await response.text()).strip())
+                    raise RuntimeError(
+                        f"Emergency stop failed with status {response.status}: {detail}"
+                    )
 
-    async def firmware_restart(self) -> None:
+    async def firmware_restart(self, timeout: float = 10.0) -> None:
         """Restart the Klipper firmware.
 
         This calls the Moonraker firmware_restart endpoint which restarts
@@ -337,14 +343,15 @@ class MoonrakerClient(PrinterAdapter):
         session = await self._ensure_session()
         url = f"{self._base_url}/printer/firmware_restart"
 
-        async with session.post(url, headers=self._headers) as response:
-            if response.status >= 400:
-                detail = self._redact((await response.text()).strip())
-                raise RuntimeError(
-                    f"Firmware restart failed with status {response.status}: {detail}"
-                )
+        async with asyncio.timeout(timeout):
+            async with session.post(url, headers=self._headers) as response:
+                if response.status >= 400:
+                    detail = self._redact((await response.text()).strip())
+                    raise RuntimeError(
+                        f"Firmware restart failed with status {response.status}: {detail}"
+                    )
 
-    async def start_print(self, filename: str) -> None:
+    async def start_print(self, filename: str, timeout: float = 30.0) -> None:
         """Start printing the specified GCode file.
 
         Args:
@@ -361,12 +368,13 @@ class MoonrakerClient(PrinterAdapter):
         url = f"{self._base_url}/printer/print/start"
         params = {"filename": filename.strip()}
 
-        async with session.post(url, params=params, headers=self._headers) as response:
-            if response.status >= 400:
-                detail = self._redact((await response.text()).strip())
-                raise RuntimeError(
-                    f"Start print failed with status {response.status}: {detail}"
-                )
+        async with asyncio.timeout(timeout):
+            async with session.post(url, params=params, headers=self._headers) as response:
+                if response.status >= 400:
+                    detail = self._redact((await response.text()).strip())
+                    raise RuntimeError(
+                        f"Start print failed with status {response.status}: {detail}"
+                    )
 
     async def execute_gcode(
         self,
@@ -512,7 +520,9 @@ class MoonrakerClient(PrinterAdapter):
                         raise RuntimeError(
                             f"Thumbnail fetch failed with status {response.status}: {detail}"
                         )
-                    return await response.read()
+                    return await _read_response_capped(
+                        response, self._max_thumbnail_bytes
+                    )
         except asyncio.TimeoutError:
             LOGGER.warning(
                 "Thumbnail fetch timed out after %.1fs (path=%s)",
@@ -712,7 +722,12 @@ class MoonrakerClient(PrinterAdapter):
                         raise RuntimeError(
                             f"Timelapse fetch failed with status {response.status}: {detail}"
                         )
-                    return await response.read()
+                    limit = (
+                        self._max_timelapse_bytes
+                        if filename.lower().endswith((".mp4", ".webm"))
+                        else self._max_thumbnail_bytes
+                    )
+                    return await _read_response_capped(response, limit)
         except asyncio.TimeoutError:
             LOGGER.warning(
                 "Timelapse fetch timed out after %.1fs (filename=%s)",
@@ -755,35 +770,36 @@ class MoonrakerClient(PrinterAdapter):
         # quote_fields=False prevents aiohttp from percent-encoding non-ASCII
         # characters in the Content-Disposition filename. Moonraker (Tornado)
         # expects raw UTF-8 filenames, not RFC 5987 encoded ones.
-        data = _aiohttp.FormData(quote_fields=False)
-        data.add_field(
-            "file",
-            open(file_path, "rb"),  # noqa: SIM115
-            filename=filename.strip(),
-            content_type="application/octet-stream",
-        )
-        data.add_field("root", "gcodes")
-
-        try:
-            async with asyncio.timeout(timeout):
-                async with session.post(
-                    url, data=data, headers=self._headers
-                ) as response:
-                    if response.status >= 400:
-                        detail = self._redact((await response.text()).strip())
-                        raise RuntimeError(
-                            f"GCode upload failed with status {response.status}: {detail}"
-                        )
-                    result = await response.json()
-                    item = result.get("result", {}).get("item", {})
-                    return item.get("path", filename.strip())
-        except asyncio.TimeoutError:
-            LOGGER.warning(
-                "GCode upload timed out after %.1fs (filename=%s)",
-                timeout,
-                filename,
+        with open(file_path, "rb") as handle:
+            data = _aiohttp.FormData(quote_fields=False)
+            data.add_field(
+                "file",
+                handle,
+                filename=filename.strip(),
+                content_type="application/octet-stream",
             )
-            raise
+            data.add_field("root", "gcodes")
+
+            try:
+                async with asyncio.timeout(timeout):
+                    async with session.post(
+                        url, data=data, headers=self._headers
+                    ) as response:
+                        if response.status >= 400:
+                            detail = self._redact((await response.text()).strip())
+                            raise RuntimeError(
+                                f"GCode upload failed with status {response.status}: {detail}"
+                            )
+                        result = await response.json()
+                        item = result.get("result", {}).get("item", {})
+                        return item.get("path", filename.strip())
+            except asyncio.TimeoutError:
+                LOGGER.warning(
+                    "GCode upload timed out after %.1fs (filename=%s)",
+                    timeout,
+                    filename,
+                )
+                raise
 
     # ------------------------------------------------------------------
     # Internals
@@ -971,6 +987,29 @@ class MoonrakerClient(PrinterAdapter):
                 "Failed to send Moonraker printer objects subscription: %s", exc
             )
             raise
+
+
+async def _read_response_capped(
+    response: aiohttp.ClientResponse, max_bytes: int
+) -> bytes:
+    declared = response.headers.get("Content-Length")
+    if declared is not None:
+        try:
+            if int(declared) > max_bytes:
+                raise RuntimeError(
+                    f"Media response exceeds {max_bytes} byte limit"
+                )
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError(f"Media response exceeds {max_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _build_ws_url(http_url: str) -> str:

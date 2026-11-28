@@ -15,7 +15,7 @@ Owl Cloud companion agent for Moonraker-powered 3D printers. This service connec
 ## Requirements
 
 - **Klipper** with **Moonraker** installed and running
-- **Python 3.10** or later
+- **Python 3.11** or later
 - **Linux** (tested on Raspberry Pi OS, Armbian, MainsailOS)
 - Internet connection
 

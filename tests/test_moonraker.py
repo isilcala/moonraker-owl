@@ -517,3 +517,89 @@ async def test_start_after_stop_raises():
 
     with pytest.raises(RuntimeError, match="stopped"):
         await client.start(on_message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method_name", "args", "path"),
+    [
+        ("execute_print_action", ("pause",), "/printer/print/pause"),
+        ("emergency_stop", (), "/printer/emergency_stop"),
+        ("firmware_restart", (), "/printer/firmware_restart"),
+        ("start_print", ("model.gcode",), "/printer/print/start"),
+    ],
+)
+async def test_control_requests_have_total_timeout(
+    unused_tcp_port_factory, method_name, args, path
+):
+    async def hanging_handler(request: web.Request) -> web.StreamResponse:
+        await asyncio.sleep(0.1)
+        return web.Response(status=500)
+
+    app = web.Application()
+    app.router.add_post(path, hanging_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+    client = MoonrakerClient(MoonrakerConfig(url=f"http://127.0.0.1:{port}"))
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await getattr(client, method_name)(*args, timeout=0.01)
+    finally:
+        await client.aclose()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_rejects_stream_above_cap(unused_tcp_port_factory):
+    async def handler(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        response.content_type = "application/octet-stream"
+        await response.prepare(request)
+        await response.write(b"12345")
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_get("/server/files/gcodes/.thumbs/model.png", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+    client = MoonrakerClient(
+        MoonrakerConfig(url=f"http://127.0.0.1:{port}"),
+        max_thumbnail_bytes=4,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="exceeds 4 byte limit"):
+            await client.fetch_thumbnail(".thumbs/model.png")
+    finally:
+        await client.aclose()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_timelapse_rejects_declared_size_above_cap(unused_tcp_port_factory):
+    async def handler(request: web.Request) -> web.StreamResponse:
+        return web.Response(body=b"12345")
+
+    app = web.Application()
+    app.router.add_get("/server/files/timelapse/video.mp4", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+    client = MoonrakerClient(
+        MoonrakerConfig(url=f"http://127.0.0.1:{port}"),
+        max_timelapse_bytes=4,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="exceeds 4 byte limit"):
+            await client.fetch_timelapse_file("video.mp4")
+    finally:
+        await client.aclose()
+        await runner.cleanup()

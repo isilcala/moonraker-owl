@@ -471,3 +471,17 @@ class TestFactoryMethods:
             backend._camera_discovery = MagicMock()
             backend.invalidate_camera_cache()
             backend._camera_discovery.invalidate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_start_failure_stops_partially_started_client():
+    config = MagicMock()
+    config.url = "http://localhost:7125"
+    client = AsyncMock()
+    client.start.side_effect = RuntimeError("start failed")
+    backend = MoonrakerBackend(config, client=client)
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        await backend.start(AsyncMock())
+
+    client.stop.assert_awaited_once()

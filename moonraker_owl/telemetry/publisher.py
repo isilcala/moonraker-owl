@@ -1345,6 +1345,21 @@ class TelemetryPublisher:
         self._status_min_interval = cfg.telemetry_cadence.status_min_interval_seconds
         self._sensors_min_interval = cfg.telemetry_cadence.sensors_min_interval_seconds
         self._sensors_force_publish_seconds = cfg.telemetry_cadence.sensors_force_publish_seconds
+        self._thumbnail_fetch_timeout_ms = cfg.telemetry_cadence.thumbnail_fetch_timeout_ms
+        self._timelapse_poll_interval = cfg.telemetry_cadence.timelapse_poll_interval_seconds
+        self._include_fields = _normalise_fields(cfg.include_fields)
+        self._exclude_fields = _normalise_fields(cfg.exclude_fields)
+        self._subscription_objects = build_subscription_manifest(
+            self._include_fields, self._exclude_fields
+        )
+        self._source.set_subscription_objects(self._subscription_objects)
+        self._poll_scheduler.update_subscribed_objects(
+            set(self._subscription_objects), build_subscription_manifest
+        )
+        self._orchestrator.status_selector.update_heartbeat_seconds(
+            cfg.telemetry_cadence.status_heartbeat_seconds
+        )
+        self._orchestrator.update_event_rate_limits()
 
         # If in idle mode, propagate the new idle interval to sensors
         if self._current_mode == "idle":
@@ -1502,7 +1517,10 @@ class TelemetryPublisher:
 
         interval = interval_seconds
         if mode == "watch":
-            interval = min(interval or self._watch_interval, self._watch_interval)
+            interval = max(
+                min(interval or self._watch_interval, self._watch_interval),
+                self._sensors_min_interval,
+            )
         else:
             interval = interval or self._idle_interval
 
@@ -1558,8 +1576,8 @@ class TelemetryPublisher:
         # Force cadence only tails the watch profile; once we drop back to idle we allow
         # forced publishes to follow the broader idle cadence rather than remaining at 1 Hz.
         if self._current_mode == "watch":
-            sensors_forced_interval = (
-                self._watch_interval if self._watch_interval and self._watch_interval > 0 else None
+            sensors_forced_interval = max(
+                self._watch_interval, self._sensors_min_interval
             )
         else:
             sensors_forced_interval = (
@@ -2070,9 +2088,13 @@ class TelemetryPublisher:
                 )
                 return
 
-            # _discover_and_subscribe_sensors() now auto-resubscribes when the
-            # object set changed (P1-13), so no explicit resubscribe is needed
-            # here.
+            worker = self._worker
+            if worker is not None and not worker.done():
+                await self._poll_scheduler.stop()
+                self._poll_scheduler.update_subscribed_objects(
+                    set(self._subscription_objects), build_subscription_manifest
+                )
+                self._poll_scheduler.start()
 
         self._track_background_task(loop.create_task(_run()))
 

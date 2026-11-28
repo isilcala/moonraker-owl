@@ -9,7 +9,7 @@
 #   ./install.sh --help       # Show help
 #
 # Requirements:
-#   - Python 3.10+
+#   - Python 3.11+
 #   - Moonraker running on this system
 #   - Internet connection (for pip packages)
 #
@@ -76,7 +76,7 @@ print_error() {
 
 check_python() {
     if ! command -v python3 &> /dev/null; then
-        print_error "Python 3 is not installed. Please install Python 3.10 or later."
+        print_error "Python 3 is not installed. Please install Python 3.11 or later."
         exit 1
     fi
 
@@ -86,8 +86,8 @@ check_python() {
     major=$(echo "$python_version" | cut -d. -f1)
     minor=$(echo "$python_version" | cut -d. -f2)
 
-    if [[ "$major" -lt 3 ]] || [[ "$major" -eq 3 && "$minor" -lt 10 ]]; then
-        print_error "Python 3.10+ is required. Found: Python $python_version"
+    if [[ "$major" -lt 3 ]] || [[ "$major" -eq 3 && "$minor" -lt 11 ]]; then
+        print_error "Python 3.11+ is required. Found: Python $python_version"
         exit 1
     fi
 

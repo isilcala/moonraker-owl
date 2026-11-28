@@ -137,3 +137,23 @@ class TestPrintJobMapping:
         assert mapping.print_job_id == "job-A"
         assert mapping.filename == "test.gcode"
         assert mapping.registered_at == now
+
+
+def test_reregistering_same_filename_removes_stale_reverse_mapping() -> None:
+    registry = PrintJobRegistry()
+    registry.register("mr-old", "cloud-old", "same.gcode")
+    registry.register("mr-new", "cloud-new", "same.gcode")
+
+    assert registry.find_by_moonraker_job_id("mr-old") is None
+    assert registry.find_by_moonraker_job_id("mr-new").print_job_id == "cloud-new"
+    assert len(registry._by_moonraker_id) == 1
+
+
+def test_reregistering_moonraker_id_removes_old_filename_mapping() -> None:
+    registry = PrintJobRegistry()
+    registry.register("mr-1", "cloud-old", "old.gcode")
+    registry.register("mr-1", "cloud-new", "new.gcode")
+
+    assert registry.find_by_filename("old.gcode") is None
+    assert registry.find_by_filename("new.gcode").print_job_id == "cloud-new"
+    assert len(registry._by_filename) == 1

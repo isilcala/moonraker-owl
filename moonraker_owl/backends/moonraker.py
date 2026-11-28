@@ -80,7 +80,11 @@ class MoonrakerBackend(PrinterBackend):
             return
 
         self._on_status = on_status
-        await self._client.start(self._dispatch_status)
+        try:
+            await self._client.start(self._dispatch_status)
+        except BaseException:
+            await self._client.stop()
+            raise
         self._started = True
         LOGGER.info("MoonrakerBackend started, connected to %s", self._config.url)
 
@@ -252,6 +256,7 @@ class MoonrakerBackend(PrinterBackend):
         if self._camera_discovery is None:
             self._camera_discovery = CameraDiscovery(
                 moonraker_base_url=self._config.url,
+                api_key=self._config.api_key,
             )
 
         # Use camera_name from config (defaults to "auto" for auto-selection)

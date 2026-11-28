@@ -705,3 +705,35 @@ async def test_concurrent_fetch_returns_false_instead_of_racing(tmp_path: Path):
     gate.set()
     assert await first is True
     assert len(session.requests) == 1
+
+
+def test_refresh_base_config_propagates_all_cached_runtime_fields():
+    from helpers import build_config
+    from test_telemetry import FakeMoonrakerClient, FakeMQTTClient
+    from moonraker_owl.telemetry import TelemetryPublisher
+
+    config = build_config()
+    moonraker = FakeMoonrakerClient({"result": {"status": {}}})
+    publisher = TelemetryPublisher(config, moonraker, FakeMQTTClient(), poll_specs=())
+
+    config.telemetry.include_fields = ["webhooks"]
+    config.telemetry.exclude_fields = ["fan"]
+    config.telemetry_cadence.status_heartbeat_seconds = 9
+    config.telemetry_cadence.thumbnail_fetch_timeout_ms = 9000
+    config.telemetry_cadence.timelapse_poll_interval_seconds = 9.0
+    config.telemetry_cadence.events_max_per_second = 5
+    config.telemetry_cadence.events_max_per_minute = 60
+
+    publisher.refresh_base_config()
+
+    assert publisher._include_fields == ("webhooks",)
+    assert publisher._exclude_fields == ("fan",)
+    assert moonraker.subscription_objects == {"webhooks": None}
+    assert publisher._orchestrator.status_selector._heartbeat_seconds == 9
+    assert publisher._thumbnail_fetch_timeout_ms == 9000
+    assert publisher._timelapse_poll_interval == 9.0
+    assert publisher._orchestrator.events._config.max_per_second == 5
+    assert publisher._orchestrator.events._config.max_per_minute == 60
+    assert publisher._orchestrator.events._config.burst_size == 5
+    assert publisher._orchestrator.events_selector._max_per_second == 5
+    assert publisher._orchestrator.events_selector._max_per_minute == 60

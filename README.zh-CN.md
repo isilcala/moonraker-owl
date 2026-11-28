@@ -15,7 +15,7 @@ Owl Cloud 打印机代理程序，用于连接 Moonraker 驱动的 3D 打印机�
 ## 系统要求
 
 - 已安装并运行 **Klipper** 和 **Moonraker**
-- **Python 3.10** 或更高版本
+- **Python 3.11** 或更高版本
 - **Linux** 系统 (已在 Raspberry Pi OS、Armbian、MainsailOS 上测试)
 - 互联网连接
 

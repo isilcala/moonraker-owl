@@ -97,7 +97,7 @@ class EventCollector:
         # on append when full, so count drops and warn (rate-limited) instead
         # of losing P0/P1 events invisibly during an event storm.
         self._dropped_overflow_total = 0
-        self._last_overflow_warn_at = 0.0
+        self._last_overflow_warn_at = float("-inf")
 
         # Legacy pending list for backward compatibility
         self._pending: List[Dict[str, Any]] = []
@@ -107,6 +107,10 @@ class EventCollector:
         self._last_refill = time.monotonic()
         self._minute_count = 0
         self._minute_start = time.monotonic()
+
+    def update_rate_config(self, rate_config: RateLimitConfig) -> None:
+        self._config = rate_config
+        self._tokens = min(self._tokens, float(rate_config.burst_size))
 
     def record(self, event: Event) -> None:
         """Record an event into the appropriate priority queue.

@@ -18,6 +18,8 @@ from typing import Any, Callable, Dict, Optional
 import aiohttp
 
 from .s3_upload import S3UploadClient
+from ..commands.handlers._url_validation import build_allowlist, validate_external_url
+from ..config import OwlConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -69,8 +71,10 @@ class ThumbnailUploader:
         token_provider: Callable[[], Optional[str]],
         s3_client: S3UploadClient,
         moonraker_fetcher: Callable[..., Any],
+        config: OwlConfig,
         http_session: Optional[aiohttp.ClientSession] = None,
     ) -> None:
+        self._config = config
         self._device_id = device_id
         self._base_url = base_url.rstrip("/")
         self._token_provider = token_provider
@@ -86,6 +90,13 @@ class ThumbnailUploader:
             self._session = aiohttp.ClientSession(timeout=_HTTP_TIMEOUT)
             self._owns_session = True
         return self._session
+
+    def _validate_upload_url(self, url: str, *, field: str) -> None:
+        allowlist = build_allowlist(
+            cloud_base_url=self._config.cloud.base_url,
+            extra_allowed_hosts=self._config.cloud.allowed_storage_hosts,
+        )
+        validate_external_url(url, field=field, command_id=None, allowlist=allowlist)
 
     async def stop(self) -> None:
         """Cancel active uploads and close resources."""
@@ -166,6 +177,7 @@ class ThumbnailUploader:
                 )
 
                 # Step 3: Upload to S3
+                self._validate_upload_url(auth.upload_url, field="uploadUrl")
                 result = await self._s3_client.upload(
                     presigned_url=auth.upload_url,
                     data=thumbnail_data,

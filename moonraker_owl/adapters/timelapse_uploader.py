@@ -19,6 +19,8 @@ from typing import Any, Callable, Dict, Optional
 import aiohttp
 
 from .s3_upload import S3UploadClient
+from ..commands.handlers._url_validation import build_allowlist, validate_external_url
+from ..config import OwlConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -72,6 +74,7 @@ class TimelapseUploader:
         token_provider: Callable[[], Optional[str]],
         s3_client: S3UploadClient,
         moonraker_fetcher: Callable[..., Any],
+        config: OwlConfig,
         http_session: Optional[aiohttp.ClientSession] = None,
     ) -> None:
         """Initialize the timelapse uploader.
@@ -85,6 +88,7 @@ class TimelapseUploader:
                 Signature: async (filename: str, timeout: float) -> Optional[bytes]
             http_session: Optional shared aiohttp session. If None, creates one.
         """
+        self._config = config
         self._device_id = device_id
         self._base_url = base_url.rstrip("/")
         self._token_provider = token_provider
@@ -100,6 +104,13 @@ class TimelapseUploader:
             self._session = aiohttp.ClientSession(timeout=_HTTP_TIMEOUT)
             self._owns_session = True
         return self._session
+
+    def _validate_upload_url(self, url: str, *, field: str) -> None:
+        allowlist = build_allowlist(
+            cloud_base_url=self._config.cloud.base_url,
+            extra_allowed_hosts=self._config.cloud.allowed_storage_hosts,
+        )
+        validate_external_url(url, field=field, command_id=None, allowlist=allowlist)
 
     async def stop(self) -> None:
         """Cancel active uploads and close resources."""
@@ -182,6 +193,7 @@ class TimelapseUploader:
                 )
 
                 # Step 2: Fetch video from Moonraker
+                self._validate_upload_url(auth.video_upload_url, field="videoUploadUrl")
                 video_data = await self._fetch_video(file_name)
                 if video_data is None:
                     # File not found on printer — confirm failure and stop
@@ -405,6 +417,7 @@ class TimelapseUploader:
     ) -> Optional[int]:
         """Fetch and upload preview image. Returns size in bytes or None on failure."""
         try:
+            self._validate_upload_url(presigned_url, field="previewUploadUrl")
             preview_data = await self._moonraker_fetcher(preview_filename, 30.0)
             if preview_data is None:
                 LOGGER.debug("Preview image not found: %s", preview_filename)

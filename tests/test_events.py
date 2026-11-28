@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
+from moonraker_owl.config import TelemetryCadenceConfig
+
 
 from moonraker_owl.telemetry.event_types import (
     Event,
@@ -15,6 +19,11 @@ from moonraker_owl.telemetry.event_types import (
 )
 from moonraker_owl.telemetry.events import EventCollector, RateLimitConfig
 from moonraker_owl.telemetry.orchestrator import TelemetryOrchestrator
+
+EVENT_DETECTION_TEST_CADENCE = TelemetryCadenceConfig(
+    events_max_per_second=1000,
+    events_max_per_minute=10000,
+)
 
 
 class FakeClock:
@@ -355,7 +364,7 @@ class TestOrchestratorEventDetection:
     def test_detect_klippy_error(self) -> None:
         """Klippy error state generates klippyError event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set ready state first
         orchestrator.ingest(
@@ -387,7 +396,7 @@ class TestOrchestratorEventDetection:
     def test_detect_toolchange(self) -> None:
         """Active extruder transition generates a print:toolchange event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Initial tool discovery — must be suppressed (None -> first tool).
         orchestrator.ingest(
@@ -426,7 +435,7 @@ class TestOrchestratorEventDetection:
     def test_toolchange_suppressed_on_initial_and_repeat(self) -> None:
         """Initial discovery and unchanged-tool updates emit no toolchange event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         orchestrator.ingest(
             {
@@ -466,7 +475,7 @@ class TestOrchestratorEventDetection:
     def test_toolchange_suppressed_when_klippy_is_not_ready(self) -> None:
         """Shutdown/error state changes must not emit timeline toolchange events."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         orchestrator.ingest(
             {
@@ -503,7 +512,7 @@ class TestOrchestratorEventDetection:
     def test_reset_with_invalid_snapshot_toolhead_does_not_emit_spurious_toolchange(self) -> None:
         """Token-renewal snapshot restore must ignore non-string toolhead.extruder values."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         orchestrator.ingest(
             {
@@ -544,7 +553,7 @@ class TestOrchestratorEventDetection:
     def test_detect_klippy_shutdown(self) -> None:
         """Klippy shutdown state generates klippyShutdown event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set ready state first
         orchestrator.ingest(
@@ -574,7 +583,7 @@ class TestOrchestratorEventDetection:
     def test_detect_klippy_disconnected(self) -> None:
         """Klippy disconnect generates klippyDisconnected event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set ready state first
         orchestrator.ingest(
@@ -595,7 +604,7 @@ class TestOrchestratorEventDetection:
     def test_detect_klippy_ready_from_error(self) -> None:
         """Klippy error -> ready generates klippyReady event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set error state first
         orchestrator.ingest(
@@ -617,7 +626,7 @@ class TestOrchestratorEventDetection:
     def test_detect_klippy_ready_from_shutdown(self) -> None:
         """Klippy shutdown -> ready generates klippyReady event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set shutdown state first
         orchestrator.ingest(
@@ -638,7 +647,7 @@ class TestOrchestratorEventDetection:
     def test_detect_klippy_ready_from_startup(self) -> None:
         """Klippy startup -> ready generates klippyReady event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set startup state first
         orchestrator.ingest(
@@ -659,7 +668,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_started(self) -> None:
         """Print standby -> printing generates printStarted event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set standby state
         orchestrator.ingest(
@@ -690,7 +699,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_paused(self) -> None:
         """Print printing -> paused generates printPaused event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -719,7 +728,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_resumed(self) -> None:
         """Print paused -> printing generates printResumed event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set paused state
         orchestrator.ingest(
@@ -748,7 +757,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_completed(self) -> None:
         """Print printing -> complete generates printCompleted event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -788,7 +797,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_completed_alternative_spelling(self) -> None:
         """Print printing -> completed (with 'ed') generates printCompleted event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -817,7 +826,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_cancelled(self) -> None:
         """Print printing -> cancelled generates printCancelled event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -846,7 +855,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_failed(self) -> None:
         """Print printing -> error generates printFailed event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -884,7 +893,7 @@ class TestOrchestratorEventDetection:
     def test_no_event_on_same_state(self) -> None:
         """No event when state doesn't change."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -903,7 +912,7 @@ class TestOrchestratorEventDetection:
     def test_no_event_for_unmapped_transition(self) -> None:
         """No event for state transitions not in mapping."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set complete state
         orchestrator.ingest(
@@ -922,7 +931,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_started_from_complete(self) -> None:
         """Print complete -> printing generates printStarted event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set complete state (previous print finished)
         orchestrator.ingest(
@@ -952,7 +961,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_started_from_cancelled(self) -> None:
         """Print cancelled -> printing generates printStarted event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set cancelled state
         orchestrator.ingest(
@@ -981,7 +990,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_started_from_error(self) -> None:
         """Print error -> printing generates printStarted event."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set error state
         orchestrator.ingest(
@@ -1014,7 +1023,7 @@ class TestOrchestratorEventDetection:
         a paused print. We handle it defensively.
         """
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set paused state
         orchestrator.ingest(
@@ -1043,7 +1052,7 @@ class TestOrchestratorEventDetection:
     def test_print_state_callback_invoked(self) -> None:
         """Print state callback is invoked on state change."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         callback_states: list[str] = []
 
@@ -1068,7 +1077,7 @@ class TestOrchestratorEventDetection:
     def test_reset_clears_state_tracking(self) -> None:
         """reset() clears state tracking fields."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set some state
         orchestrator.ingest(
@@ -1118,7 +1127,7 @@ class TestOrchestratorEventDetection:
         4. We should generate printCompleted event based on job_status
         """
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -1169,7 +1178,7 @@ class TestOrchestratorEventDetection:
         4. We should generate printCompleted event
         """
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Step 1: Print starts - action:added with NO status field (like production)
         orchestrator.ingest(
@@ -1239,7 +1248,7 @@ class TestOrchestratorEventDetection:
         2. No printCompleted event when second print finishes (status unchanged)
         """
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # ========== FIRST PRINT ==========
         # action:added for first print
@@ -1371,7 +1380,7 @@ class TestOrchestratorEventDetection:
     def test_detect_print_cancelled_via_job_status(self) -> None:
         """Print cancellation detected via job_status when print_stats.state lags."""
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Set printing state
         orchestrator.ingest(
@@ -1428,7 +1437,7 @@ class TestOrchestratorEventDetection:
         - Extra printStarted or printFailed events during recovery
         """
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
 
         # Step 1: Print is running
         orchestrator.ingest(
@@ -1521,7 +1530,7 @@ class TestOrchestratorEventDetection:
         4. BUG: printStarted event emitted!
         """
         clock = FakeClock(datetime(2025, 11, 30, 10, 0, 0, tzinfo=timezone.utc))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_DETECTION_TEST_CADENCE)
         
         # Step 1: Initial state - printing
         orchestrator.ingest(
@@ -1621,3 +1630,19 @@ class TestQueueOverflowVisibility:
 
         assert len([m for m in warnings if "queue full" in m]) == 1
         assert collector.dropped_overflow_total == 9
+
+
+def test_orchestrator_enforces_event_cadence_and_burst_limit():
+    orchestrator = TelemetryOrchestrator(
+        cadence=TelemetryCadenceConfig(
+            events_max_per_second=1,
+            events_max_per_minute=2,
+        )
+    )
+    for _ in range(3):
+        orchestrator.events.record(Event(EventName.PRINT_PAUSED, "test"))
+
+    assert orchestrator.events._config.max_per_second == 1
+    assert orchestrator.events._config.max_per_minute == 2
+    assert orchestrator.events._config.burst_size == 1
+    assert len(orchestrator.events.harvest()) == 1

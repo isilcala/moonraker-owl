@@ -67,6 +67,7 @@ class CameraDiscovery:
         *,
         session: Optional[aiohttp.ClientSession] = None,
         probe_timeout: float = 3.0,
+        api_key: Optional[str] = None,
     ) -> None:
         """Initialize the camera discovery.
 
@@ -79,6 +80,7 @@ class CameraDiscovery:
         self._session = session
         self._owns_session = session is None
         self._probe_timeout = probe_timeout
+        self._headers = {"X-Api-Key": api_key} if api_key else {}
 
         # Cache
         self._cached_webcams: Optional[List[WebcamInfo]] = None
@@ -174,7 +176,7 @@ class CameraDiscovery:
 
         try:
             async with asyncio.timeout(self._probe_timeout):
-                async with session.get(url) as response:
+                async with session.get(url, headers=self._headers) as response:
                     if response.status != 200:
                         LOGGER.debug(
                             "Moonraker webcam API returned %d",

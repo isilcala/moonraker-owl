@@ -358,18 +358,3 @@ class CommandIdempotencyGuard:
                 path,
                 exc,
             )
-
-        # If still over limit after TTL cleanup, remove oldest entries
-        if len(self._processed) >= self._max_entries:
-            # Sort by processed_at and remove oldest half
-            sorted_entries = sorted(
-                self._processed.items(), key=lambda x: x[1].processed_at
-            )
-            remove_count = len(sorted_entries) // 2
-            for key, _ in sorted_entries[:remove_count]:
-                del self._processed[key]
-            LOGGER.warning(
-                "Forced cleanup of %d oldest command entries (max_entries=%d reached)",
-                remove_count,
-                self._max_entries,
-            )

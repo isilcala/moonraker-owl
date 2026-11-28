@@ -128,6 +128,10 @@ class StatusSelector:
         self._last_updated: Optional[datetime] = None
         self._last_emitted_at: Optional[datetime] = None
 
+    def update_heartbeat_seconds(self, heartbeat_seconds: int) -> None:
+        self._heartbeat_seconds = heartbeat_seconds
+        self._last_contract_hash = None
+
     def reset(self) -> None:
         self._last_contract_hash = None
         self._last_updated = None
@@ -552,6 +556,10 @@ class EventsSelector:
     """
 
     def __init__(self, *, max_per_second: int = 1, max_per_minute: int = 20) -> None:
+        self._max_per_second = max(0, max_per_second)
+        self._max_per_minute = max(0, max_per_minute)
+
+    def update_rate_limits(self, *, max_per_second: int, max_per_minute: int) -> None:
         self._max_per_second = max(0, max_per_second)
         self._max_per_minute = max(0, max_per_minute)
 

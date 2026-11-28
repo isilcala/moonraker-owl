@@ -1754,3 +1754,24 @@ class TestForceInterruptsBackoff:
 
         assert attempts == 2
         assert elapsed < 5.0  # did not wait out the 30s backoff
+
+
+@pytest.mark.asyncio
+async def test_moonraker_api_key_is_shared_with_all_providers(reporter_config):
+    reporter_config.moonraker_api_key = "secret-key"
+    reporter = MetadataReporter(reporter_config, make_token_provider())
+    await reporter.start()
+    try:
+        assert reporter._provider_session is not None
+        assert reporter._provider_session.headers["X-Api-Key"] == "secret-key"
+        assert reporter._provider_session is not reporter._session
+        moonraker_providers = [
+            provider for provider in reporter._providers
+            if not isinstance(provider, SystemInfoProvider)
+        ]
+        assert all(
+            provider._session is reporter._provider_session
+            for provider in moonraker_providers
+        )
+    finally:
+        await reporter.stop()

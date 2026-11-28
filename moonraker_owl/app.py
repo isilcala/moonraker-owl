@@ -809,6 +809,7 @@ class MoonrakerOwlApp:
         reporter_config = MetadataReporterConfig(
             api_base_url=self._config.cloud.base_url,
             moonraker_url=self._config.moonraker.url,
+            moonraker_api_key=self._config.moonraker.api_key,
             device_id=device_id,
             refresh_interval_seconds=metadata_config.refresh_interval_hours * 3600,
             initial_retry_delay=metadata_config.initial_retry_delay_seconds,
@@ -1168,6 +1169,7 @@ class MoonrakerOwlApp:
                     token_provider=self._token_manager.get_token,
                     s3_client=S3UploadClient(),
                     moonraker_fetcher=moonraker_client.fetch_timelapse_file,
+                    config=self._config,
                 )
                 telemetry.set_timelapse_uploader(self._timelapse_uploader)
                 LOGGER.info("TimelapseUploader initialized (Agent-Initiated upload)")
@@ -1184,6 +1186,7 @@ class MoonrakerOwlApp:
                     token_provider=self._token_manager.get_token,
                     s3_client=S3UploadClient(),
                     moonraker_fetcher=moonraker_client.fetch_thumbnail,
+                    config=self._config,
                 )
                 telemetry.set_thumbnail_uploader(self._thumbnail_uploader)
                 LOGGER.info("ThumbnailUploader initialized (Agent-Initiated upload)")
@@ -1292,12 +1295,12 @@ class MoonrakerOwlApp:
                 except Exception:  # pragma: no cover - defensive cleanup
                     pass
             try:
-                await self._command_processor.stop()
-            except Exception:  # pragma: no cover - defensive cleanup
-                pass
-            try:
                 await self._command_processor.abandon_inflight(reason)
             except (AttributeError, Exception):  # pragma: no cover - defensive cleanup
+                pass
+            try:
+                await self._command_processor.stop()
+            except Exception:  # pragma: no cover - defensive cleanup
                 pass
             await self._health.update(
                 "commands",

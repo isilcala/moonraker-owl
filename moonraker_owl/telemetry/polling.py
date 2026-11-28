@@ -132,6 +132,14 @@ class PollingScheduler:
         self._poll_groups: list[_PollGroup] = []
         self._poll_tasks: list[asyncio.Task[None]] = []
 
+    def update_subscribed_objects(
+        self,
+        subscribed_objects: set[str],
+        build_manifest: Callable[[Iterable[str], tuple[()]], Dict[str, Optional[list[str]]]],
+    ) -> None:
+        self._subscribed_objects = set(subscribed_objects)
+        self.build_poll_groups(build_manifest)
+
     def build_poll_groups(
         self,
         build_manifest: Callable[[Iterable[str], tuple[()]], Dict[str, Optional[list[str]]]],

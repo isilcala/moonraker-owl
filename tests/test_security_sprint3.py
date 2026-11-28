@@ -199,6 +199,17 @@ class TestSensorsRateFloor:
         # is supplied but mode != watch; interval=0.1 is preserved as-is.
         assert publisher._sensors_interval == pytest.approx(0.1)
 
+    def test_watch_floor_survives_upper_cap_and_forced_schedule(self) -> None:
+        publisher = self._make_publisher(floor=5.0)
+
+        publisher.apply_sensors_rate(
+            mode="watch", interval_seconds=1.0, duration_seconds=10
+        )
+
+        assert publisher._sensors_interval == pytest.approx(5.0)
+        schedule = publisher._cadence_controller.get_schedule("sensors")
+        assert schedule.forced_interval == pytest.approx(5.0)
+
     def test_default_floor_is_500ms(self) -> None:
         from moonraker_owl.config import TelemetryCadenceConfig
 

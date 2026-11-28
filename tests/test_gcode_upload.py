@@ -223,3 +223,89 @@ async def test_upload_empty_filename_raises():
             await client.upload_gcode_file(filename="", file_path="/nonexistent")
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_s3_upload_does_not_follow_redirect(unused_tcp_port_factory):
+    from moonraker_owl.adapters.s3_upload import S3UploadClient
+
+    redirected = []
+
+    async def start_handler(request: web.Request) -> web.StreamResponse:
+        return web.Response(status=307, headers={"Location": "/target"})
+
+    async def target_handler(request: web.Request) -> web.StreamResponse:
+        redirected.append(await request.read())
+        return web.Response(status=200)
+
+    app = web.Application()
+    app.router.add_put("/start", start_handler)
+    app.router.add_put("/target", target_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+    client = S3UploadClient(max_retries=1, timeout=1)
+    try:
+        result = await client.upload(
+            f"http://127.0.0.1:{port}/start", b"private", "key"
+        )
+        assert result.success is False
+        assert redirected == []
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_upload_closes_file_handle_on_success(
+    moonraker_upload_server, monkeypatch
+):
+    import builtins
+
+    handles = []
+    real_open = builtins.open
+
+    def tracked_open(*args, **kwargs):
+        handle = real_open(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", tracked_open)
+    config = MoonrakerConfig(url=moonraker_upload_server.make_url("/"), api_key="")
+    client = MoonrakerClient(config)
+    tmp = _make_temp_gcode()
+    try:
+        await client.upload_gcode_file(filename="test.gcode", file_path=tmp)
+        assert handles and all(handle.closed for handle in handles)
+    finally:
+        await client.aclose()
+        os.unlink(tmp)
+
+
+@pytest.mark.asyncio
+async def test_upload_closes_file_handle_on_error(
+    moonraker_error_server, monkeypatch
+):
+    import builtins
+
+    handles = []
+    real_open = builtins.open
+
+    def tracked_open(*args, **kwargs):
+        handle = real_open(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", tracked_open)
+    config = MoonrakerConfig(url=moonraker_error_server.make_url("/"), api_key="")
+    client = MoonrakerClient(config)
+    tmp = _make_temp_gcode()
+    try:
+        with pytest.raises(RuntimeError):
+            await client.upload_gcode_file(filename="test.gcode", file_path=tmp)
+        assert handles and all(handle.closed for handle in handles)
+    finally:
+        await client.aclose()
+        os.unlink(tmp)

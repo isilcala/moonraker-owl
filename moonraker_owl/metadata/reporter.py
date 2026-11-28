@@ -53,6 +53,8 @@ class MetadataReporterConfig:
     # Device ID for the API path
     device_id: str
 
+    moonraker_api_key: Optional[str] = None
+
     # Refresh interval in seconds (default: 24 hours)
     refresh_interval_seconds: float = 86400.0
 
@@ -105,6 +107,7 @@ class MetadataReporter:
         self._token_provider = token_provider
         self._session = session
         self._owns_session = session is None
+        self._provider_session: Optional[aiohttp.ClientSession] = None
 
         self._providers: List[BaseProvider] = []
         self._report_task: Optional[asyncio.Task[None]] = None
@@ -156,6 +159,13 @@ class MetadataReporter:
         # Clean up providers
         await self._cleanup_providers()
 
+        if (
+            self._provider_session is not None
+            and self._provider_session is not self._session
+        ):
+            await self._provider_session.close()
+        self._provider_session = None
+
         # Clean up session if we own it
         if self._owns_session and self._session is not None:
             await self._session.close()
@@ -166,16 +176,22 @@ class MetadataReporter:
     def _initialize_providers(self) -> None:
         """Initialize capability providers."""
         moonraker_url = self._config.moonraker_url
+        provider_session = self._session
+        if self._config.moonraker_api_key:
+            provider_session = aiohttp.ClientSession(
+                headers={"X-Api-Key": self._config.moonraker_api_key}
+            )
+        self._provider_session = provider_session
 
         self._providers = [
             SystemInfoProvider(),
-            MoonrakerProvider(moonraker_url),
-            KlipperProvider(moonraker_url),
-            MotionProvider(moonraker_url),
-            CameraProvider(moonraker_url),
-            SensorInventoryProvider(moonraker_url),
-            GCodeMacroProvider(moonraker_url),
-            InstanceFingerprintProvider(moonraker_url),
+            MoonrakerProvider(moonraker_url, session=provider_session),
+            KlipperProvider(moonraker_url, session=provider_session),
+            MotionProvider(moonraker_url, session=provider_session),
+            CameraProvider(moonraker_url, session=provider_session),
+            SensorInventoryProvider(moonraker_url, session=provider_session),
+            GCodeMacroProvider(moonraker_url, session=provider_session),
+            InstanceFingerprintProvider(moonraker_url, session=provider_session),
         ]
 
     async def _cleanup_providers(self) -> None:
@@ -251,6 +267,7 @@ class MetadataReporter:
             finally:
                 stop_task.cancel()
                 force_task.cancel()
+                await asyncio.gather(stop_task, force_task, return_exceptions=True)
 
             if self._stop_event.is_set():
                 return
@@ -275,6 +292,7 @@ class MetadataReporter:
             finally:
                 stop_task.cancel()
                 force_task.cancel()
+                await asyncio.gather(stop_task, force_task, return_exceptions=True)
 
             if self._stop_event.is_set():
                 break
@@ -354,6 +372,7 @@ class MetadataReporter:
                 finally:
                     stop_task.cancel()
                     force_task.cancel()
+                    await asyncio.gather(stop_task, force_task, return_exceptions=True)
 
                 if self._stop_event.is_set():
                     return

@@ -6,8 +6,14 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
+from moonraker_owl.config import TelemetryCadenceConfig
 from moonraker_owl.telemetry.orchestrator import TelemetryOrchestrator
 from moonraker_owl.telemetry.event_types import EventName
+
+EVENT_REPLAY_TEST_CADENCE = TelemetryCadenceConfig(
+    events_max_per_second=1000,
+    events_max_per_minute=10000,
+)
 
 
 class FakeClock:
@@ -55,7 +61,7 @@ def test_fixture_replay_print_lifecycle() -> None:
     entries = load_fixture("moonraker-stream-20251102T151954Z.jsonl")
     
     clock = FakeClock(datetime(2025, 11, 2, 15, 19, 54, tzinfo=timezone.utc))
-    orchestrator = TelemetryOrchestrator(clock=clock)
+    orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_REPLAY_TEST_CADENCE)
     
     all_events: List[Any] = []
     state_transitions: List[str] = []
@@ -127,7 +133,7 @@ def test_fixture_replay_no_spurious_events() -> None:
     entries = load_fixture("moonraker-stream-20251102T151954Z.jsonl")
     
     clock = FakeClock(datetime(2025, 11, 2, 15, 19, 54, tzinfo=timezone.utc))
-    orchestrator = TelemetryOrchestrator(clock=clock)
+    orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_REPLAY_TEST_CADENCE)
     
     all_events: List[Any] = []
     
@@ -198,7 +204,7 @@ def test_fixture_replay_emergency_stop() -> None:
     entries = load_fixture("emergency-stop-stream.jsonl")
     
     clock = FakeClock(datetime(2025, 12, 3, 11, 44, 0, tzinfo=timezone.utc))
-    orchestrator = TelemetryOrchestrator(clock=clock)
+    orchestrator = TelemetryOrchestrator(clock=clock, cadence=EVENT_REPLAY_TEST_CADENCE)
     
     all_events: List[Any] = []
     

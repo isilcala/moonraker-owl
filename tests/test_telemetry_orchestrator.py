@@ -8,8 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from moonraker_owl.config import TelemetryCadenceConfig
 from moonraker_owl.telemetry import TelemetryOrchestrator
 from moonraker_owl.telemetry.state_store import MoonrakerStateStore
+
+EVENT_PAYLOAD_TEST_CADENCE = TelemetryCadenceConfig(
+    events_max_per_second=1000,
+    events_max_per_minute=10000,
+)
 
 
 class FakeClock:
@@ -785,7 +791,9 @@ class TestPrintEventPayloads:
         """Create an orchestrator with an active print job following the production flow."""
         now = datetime(2025, 6, 15, 10, 0, 0, tzinfo=timezone.utc)
         clock = IncrementingClock(now, step=timedelta(seconds=1))
-        orchestrator = TelemetryOrchestrator(clock=clock)
+        orchestrator = TelemetryOrchestrator(
+            clock=clock, cadence=EVENT_PAYLOAD_TEST_CADENCE
+        )
 
         # Step 1: Job starts - action:added (like production)
         orchestrator.ingest({

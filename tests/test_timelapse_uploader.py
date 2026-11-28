@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from helpers import build_config
 from moonraker_owl.adapters.s3_upload import UploadResult
 from moonraker_owl.adapters.timelapse_uploader import (
     MAX_UPLOAD_RETRIES,
@@ -147,6 +148,12 @@ async def _fake_moonraker_fetch(filename: str, timeout: float = 120.0) -> Option
     return VIDEO_DATA
 
 
+def _storage_config():
+    config = build_config()
+    config.cloud.allowed_storage_hosts = ["s3.example.com"]
+    return config
+
+
 def _make_uploader(
     session: FakeSession,
     s3: Optional[FakeS3Client] = None,
@@ -159,6 +166,7 @@ def _make_uploader(
         token_provider=lambda: token,
         s3_client=s3 or FakeS3Client(),
         moonraker_fetcher=moonraker_fetcher or _fake_moonraker_fetch,
+        config=_storage_config(),
         http_session=session,
     )
 
@@ -717,8 +725,17 @@ async def test_stop_closes_owned_session():
         token_provider=lambda: "jwt",
         s3_client=FakeS3Client(),
         moonraker_fetcher=_fake_moonraker_fetch,
+        config=_storage_config(),
         # No http_session → owns_session=True
     )
     assert uploader._owns_session is True
     # Don't actually use it; just verify cleanup doesn't crash
     await uploader.stop()
+
+
+def test_rejects_non_allowlisted_storage_url():
+    uploader = _make_uploader(FakeSession())
+    with pytest.raises(RuntimeError, match="not in cloud.allowed_storage_hosts"):
+        uploader._validate_upload_url(
+            "https://attacker.example.net/video", field="videoUploadUrl"
+        )

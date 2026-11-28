@@ -114,7 +114,7 @@ class CommandProcessor(
 
         # State-based command completion tracking
         self._pending_state_commands: Dict[str, _PendingStateCommand] = {}
-        self._command_timeout_seconds = 30.0
+        self._command_timeout_seconds = config.commands.ack_timeout_seconds
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         # Periodic sweep of expired pending-state commands. Without this,
@@ -123,6 +123,8 @@ class CommandProcessor(
         # indefinitely on a low-traffic printer.
         self._cleanup_task: Optional[asyncio.Task[Any]] = None
         self._cleanup_interval_seconds = 10.0
+        self._command_tasks: set[asyncio.Task[Any]] = set()
+        self._accepting_commands = False
 
         # Capture concurrency control: prevent overlapping captures (C-01)
         self._capture_semaphore = asyncio.Semaphore(1)
@@ -232,6 +234,7 @@ class CommandProcessor(
             return
 
         self._loop = asyncio.get_running_loop()
+        self._accepting_commands = True
         self._mqtt.set_message_handler(self._handle_message)
         self._mqtt.subscribe(self._command_subscription, qos=1)
         self._handler_registered = True
@@ -240,6 +243,7 @@ class CommandProcessor(
         LOGGER.info("Command processor subscribed to %s", self._command_subscription)
 
     async def stop(self) -> None:
+        self._accepting_commands = False
         if self._handler_registered:
             if self._cleanup_task is not None:
                 self._cleanup_task.cancel()
@@ -257,6 +261,13 @@ class CommandProcessor(
                 self._mqtt.set_message_handler(None)
                 self._handler_registered = False
 
+        current = asyncio.current_task()
+        tasks = [task for task in self._command_tasks if task is not current]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         # Close the HTTP clients this processor owns (the backend factory
         # creates them specifically for the processor). Both clients recreate
         # their aiohttp session lazily on next use, so closing here is safe
@@ -265,6 +276,19 @@ class CommandProcessor(
             await self._s3_upload.close()
         if self._camera is not None:
             await self._camera.close()
+
+    def _track_command_task(self, task: asyncio.Task[Any]) -> None:
+        self._command_tasks.add(task)
+
+        def _on_done(completed: asyncio.Task[Any]) -> None:
+            self._command_tasks.discard(completed)
+            if completed.cancelled():
+                return
+            exc = completed.exception()
+            if exc is not None:
+                LOGGER.error("Command task failed: %s", exc, exc_info=exc)
+
+        task.add_done_callback(_on_done)
 
     async def _cleanup_loop(self) -> None:
         """Periodically expire stuck pending-state commands."""
@@ -279,6 +303,20 @@ class CommandProcessor(
             raise
 
     async def _handle_message(self, topic: str, payload: bytes) -> None:
+        if not self._accepting_commands:
+            return
+        task = asyncio.current_task()
+        if task is not None:
+            self._command_tasks.add(task)
+        try:
+            await self._handle_message_inner(topic, payload)
+        except Exception:
+            LOGGER.exception("Command message handling failed")
+        finally:
+            if task is not None:
+                self._command_tasks.discard(task)
+
+    async def _handle_message_inner(self, topic: str, payload: bytes) -> None:
         command_name = _extract_command_name(topic, self._device_id)
         if not command_name:
             return
@@ -557,10 +595,13 @@ class CommandProcessor(
             finally:
                 self._finish_inflight(pending.command_id)
 
+        def _schedule() -> None:
+            if not self._accepting_commands:
+                return
+            self._track_command_task(self._loop.create_task(send_ack()))
+
         try:
-            self._loop.call_soon(
-                lambda: self._loop.create_task(send_ack())
-            )
+            self._loop.call_soon(_schedule)
         except RuntimeError:
             # Shutdown race: the loop closed between the pending-state pop
             # and this scheduling call. Swallow it — this runs on the

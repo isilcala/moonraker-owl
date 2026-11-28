@@ -167,3 +167,15 @@ class TestIdempotencyCleanup:
 
         # Should have been cleaned up
         assert guard.entry_count <= 5
+
+
+def test_small_capacity_persistence_matches_memory(tmp_path):
+    import json
+
+    state_path = tmp_path / "idempotency.json"
+    guard = CommandIdempotencyGuard(max_entries=2, state_path=state_path)
+    guard.mark_processed("cmd-1", status="completed", stage="execution")
+    guard.mark_processed("cmd-2", status="completed", stage="execution")
+
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))["entries"]
+    assert len(persisted) == guard.entry_count

@@ -131,6 +131,7 @@ class S3UploadClient:
                         presigned_url,
                         data=data,
                         headers=headers,
+                        allow_redirects=False,
                     ) as response:
                         if response.status in (200, 201, 204):
                             LOGGER.info(

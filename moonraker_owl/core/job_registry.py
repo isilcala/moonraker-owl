@@ -101,6 +101,16 @@ class PrintJobRegistry:
             registered_at=self._clock(),
         )
 
+        previous_for_id = self._by_moonraker_id.get(moonraker_job_id)
+        if previous_for_id is not None and previous_for_id.filename != filename:
+            self._by_filename.pop(previous_for_id.filename, None)
+        previous_for_filename = self._by_filename.get(filename)
+        if (
+            previous_for_filename is not None
+            and previous_for_filename.moonraker_job_id != moonraker_job_id
+        ):
+            self._by_moonraker_id.pop(previous_for_filename.moonraker_job_id, None)
+
         # Store in both indexes
         self._by_moonraker_id[moonraker_job_id] = mapping
         # Move to end if already exists (for LRU-like behavior)

@@ -68,6 +68,7 @@ def test_load_config_overrides_cadence(tmp_path: Path) -> None:
         """
 [telemetry_cadence]
 status_heartbeat_seconds = 45
+status_min_interval_seconds = 4.5
 events_max_per_second = 3
         """.strip()
         + "\n",
@@ -77,6 +78,7 @@ events_max_per_second = 3
     config = load_config(config_path)
 
     assert config.telemetry_cadence.status_heartbeat_seconds == 45
+    assert config.telemetry_cadence.status_min_interval_seconds == 4.5
     assert config.telemetry_cadence.events_max_per_second == 3
 
 

@@ -603,3 +603,52 @@ async def test_capture_succeeds_when_url_allowlisted_and_size_ok():
 
     s3_upload.upload.assert_awaited_once()
     await proc.stop()
+
+
+@pytest.mark.asyncio
+async def test_download_gcode_rejects_redirect(unused_tcp_port_factory):
+    async def start_handler(request: web.Request) -> web.StreamResponse:
+        return web.Response(status=307, headers={"Location": "/target"})
+
+    async def target_handler(request: web.Request) -> web.StreamResponse:
+        return web.Response(text="G28\n", content_type="text/plain")
+
+    app = web.Application()
+    app.router.add_get("/start", start_handler)
+    app.router.add_get("/target", target_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = unused_tcp_port_factory()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+
+    cfg = build_config()
+    cfg.cloud.allowed_storage_hosts = ["127.0.0.1"]
+    moonraker = FakeMoonraker()
+    moonraker.upload_gcode_file = AsyncMock(return_value="x")  # type: ignore[method-assign]
+    mqtt = FakeMQTT()
+    proc = CommandProcessor(cfg, moonraker, mqtt)
+    await proc.start()
+    try:
+        await mqtt.emit(
+            "owl/printers/device-123/commands/task:download-gcode",
+            {
+                "$id": "cmd-redirect",
+                "payload": {
+                    "command": "task:download-gcode",
+                    "parameters": {
+                        "transferId": "t-redirect",
+                        "downloadUrl": f"http://127.0.0.1:{port}/start",
+                        "fileName": "x.gcode",
+                        "fileSizeBytes": 4,
+                    },
+                },
+            },
+        )
+        result = _last_completed_result(mqtt)
+        assert result["success"] is False
+        assert result["error"] == "redirect_not_allowed"
+        moonraker.upload_gcode_file.assert_not_awaited()
+    finally:
+        await proc.stop()
+        await runner.cleanup()

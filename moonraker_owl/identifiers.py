@@ -1,7 +1,7 @@
 """UUID v7 (RFC 9562) generation for message identifiers.
 
 Python 3.14+ provides uuid.uuid7() natively. This module provides a
-compatible implementation for Python >= 3.10.
+compatible implementation for Python >= 3.11.
 """
 
 from __future__ import annotations

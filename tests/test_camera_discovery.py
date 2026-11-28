@@ -208,3 +208,25 @@ class TestRemoteMoonrakerDiscovery:
         """Absolute URLs should remain untouched regardless of Moonraker host."""
         url = "http://10.0.0.5:8080/snapshot"
         assert remote_discovery._resolve_webcam_url(url) == url
+
+
+@pytest.mark.asyncio
+async def test_moonraker_api_key_is_sent():
+    discovery = CameraDiscovery("http://127.0.0.1:7125", api_key="secret-key")
+    mock_response = {"result": {"webcams": []}}
+    with patch.object(discovery, "_ensure_session") as mock_session:
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value=mock_response)
+        mock_session_obj = MagicMock()
+        mock_session_obj.get = MagicMock(
+            return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_resp))
+        )
+        mock_session.return_value = mock_session_obj
+
+        await discovery._fetch_webcams_from_moonraker()
+
+    mock_session_obj.get.assert_called_once_with(
+        "http://127.0.0.1:7125/server/webcams/list",
+        headers={"X-Api-Key": "secret-key"},
+    )

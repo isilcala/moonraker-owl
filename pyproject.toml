@@ -11,7 +11,7 @@ license = { text = "MIT" }
 authors = [
   { name = "Owl Engineering" }
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
   # Audit A-07: every runtime dependency carries an upper bound on the
   # next major version so an unreviewed major release cannot land on
@@ -22,7 +22,7 @@ dependencies = [
   "backoff>=2.2,<3",
   "pydantic>=2.7,<3",
   "cryptography>=50.0.0,<51",
-  "Pillow>=10.3,<13",
+  "Pillow>=13.0.0,<14",
   "tomli>=2.0,<3; python_version < '3.11'",
 ]
 

@@ -2734,3 +2734,73 @@ async def test_schedule_ack_tolerates_closed_event_loop(config, caplog):
     assert "cmd-loop" in warnings[0].getMessage()
 
     await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_active_handler_before_late_terminal_ack(config):
+    mqtt = FakeMQTT()
+    processor = CommandProcessor(config, FakeMoonraker(), mqtt)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked(message):
+        entered.set()
+        await release.wait()
+        return {"done": True}
+
+    processor.register_command("test:block", blocked)
+    await processor.start()
+    task = asyncio.create_task(
+        processor._handle_message(
+            "owl/printers/device-123/commands/test:block",
+            b'{"$id":"cmd-block","payload":{"command":"test:block"}}',
+        )
+    )
+    await entered.wait()
+
+    await processor.abandon_inflight("shutdown")
+    await processor.stop()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    statuses = [
+        json.loads(payload.decode("utf-8"))["payload"]["status"]
+        for _, payload, _, _ in mqtt.published
+    ]
+    assert statuses == ["accepted", "failed"]
+    assert not processor._command_tasks
+
+
+def test_command_timeout_uses_runtime_config(config):
+    config.commands.ack_timeout_seconds = 7.0
+    processor = CommandProcessor(config, FakeMoonraker(), FakeMQTT())
+    assert processor._command_timeout_seconds == 7.0
+
+
+def test_identity_fallback_requires_tenant_separator(config):
+    config.cloud.tenant_id = None
+    config.cloud.username = config.cloud.device_id
+    processor = CommandProcessor(config, FakeMoonraker(), FakeMQTT())
+    assert processor._tenant_id is None
+
+    config.cloud.username = "tenant-1:device-1"
+    processor = CommandProcessor(config, FakeMoonraker(), FakeMQTT())
+    assert processor._tenant_id == "tenant-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [b"[]", b'{"$id":"cmd-list","payload":[]}', b'{"$id":"cmd-null","payload":null}'])
+async def test_non_object_command_payload_returns_invalid_payload(config, raw):
+    mqtt = FakeMQTT()
+    processor = CommandProcessor(config, FakeMoonraker(), mqtt)
+    await processor.start()
+
+    result = mqtt.handler("owl/printers/device-123/commands/print:pause", raw)
+    if hasattr(result, "__await__"):
+        await result
+
+    ack = json.loads(mqtt.published[-1][1].decode("utf-8"))
+    assert ack["payload"]["status"] == "failed"
+    assert ack["payload"]["reason"]["code"] == "invalid_payload"
+    await processor.stop()
