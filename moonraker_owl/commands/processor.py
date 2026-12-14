@@ -114,7 +114,6 @@ class CommandProcessor(
 
         # State-based command completion tracking
         self._pending_state_commands: Dict[str, _PendingStateCommand] = {}
-        self._command_timeout_seconds = config.commands.ack_timeout_seconds
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         # Periodic sweep of expired pending-state commands. Without this,
@@ -197,6 +196,29 @@ class CommandProcessor(
             PrinterCommandNames.CANCEL: lambda m: self._execute_print_action(m, "cancel"),
         }
 
+    async def replace_camera(
+        self, camera: Optional[CameraClient], preprocessor: Optional[ImagePreprocessor]
+    ) -> None:
+        # The capture handler holds this semaphore through preprocessing and
+        # upload. Each frame uses one consistent pair of resources.
+        try:
+            async with self._capture_semaphore:
+                previous = self._camera
+                self._camera, self._image_preprocessor = camera, preprocessor
+        except asyncio.CancelledError:
+            if camera is not None:
+                await camera.close()
+            raise
+        if previous is not None:
+            try:
+                await previous.close()
+            except Exception:
+                LOGGER.warning("Retired camera close failed", exc_info=True)
+
+    @property
+    def _command_timeout_seconds(self) -> float:
+        return self._config.commands.ack_timeout_seconds
+
     def register_command(
         self,
         command_name: str,
@@ -234,10 +256,18 @@ class CommandProcessor(
             return
 
         self._loop = asyncio.get_running_loop()
-        self._accepting_commands = True
         self._mqtt.set_message_handler(self._handle_message)
-        self._mqtt.subscribe(self._command_subscription, qos=1)
+        try:
+            self._mqtt.subscribe(self._command_subscription, qos=1)
+        except Exception:
+            self._mqtt.set_message_handler(None)
+            try:
+                self._mqtt.unsubscribe(self._command_subscription)
+            except Exception:
+                LOGGER.debug("Failed to remove partial subscription", exc_info=True)
+            raise
         self._handler_registered = True
+        self._accepting_commands = True
         if self._cleanup_task is None or self._cleanup_task.done():
             self._cleanup_task = self._loop.create_task(self._cleanup_loop())
         LOGGER.info("Command processor subscribed to %s", self._command_subscription)
@@ -368,6 +398,8 @@ class CommandProcessor(
 
             details = await self._execute(message)
         except CommandProcessingError as exc:
+            if message.command_id not in self._inflight:
+                return
             await self._publish_ack(
                 command_name,
                 message.command_id,
@@ -387,6 +419,8 @@ class CommandProcessor(
             )
             self._finish_inflight(message.command_id)
         except Exception:
+            if message.command_id not in self._inflight:
+                return
             # Catch-all for handler bugs and other unexpected failures. Without
             # this the command leaks from _inflight and every cloud-side retry
             # hits the silent duplicate drop above, with no terminal ACK ever
@@ -413,8 +447,11 @@ class CommandProcessor(
         else:
             # Check if this command requires state confirmation
             expected_state = COMMAND_EXPECTED_STATES.get(message.command)
-            if expected_state:
-                # Don't send 'completed' yet - wait for state change
+            tracked = self._inflight.get(message.command_id)
+            if tracked is None:
+                return  # abandoned while awaiting the action
+            if expected_state and not tracked.state_confirmed:
+                # The HTTP call succeeded, but telemetry has not confirmed it yet.
                 self._begin_pending_state(command_name, message, expected_state)
                 LOGGER.debug(
                     "Command %s awaiting state '%s'",
@@ -422,15 +459,15 @@ class CommandProcessor(
                     expected_state,
                 )
             else:
-                # No state confirmation needed - complete immediately
+                # An early confirmation is only valid once the HTTP call succeeds.
                 await self._publish_ack(
                     command_name,
                     message.command_id,
                     "completed",
                     stage="execution",
-                    result=details,
+                    result=None if expected_state else details,
                 )
-                self._record_command_state(message, "completed", details=details)
+                self._record_command_state(message, "completed", details=None if expected_state else details)
                 self._finish_inflight(message.command_id)
 
     def _record_command_state(
@@ -489,10 +526,12 @@ class CommandProcessor(
         Args:
             new_state: The new print state (e.g., 'paused', 'printing', 'cancelled')
         """
-        if not self._pending_state_commands:
-            return
-
         normalized_state = new_state.lower() if new_state else ""
+        # The websocket can beat either the action response or its follow-up
+        # state query. Remember that edge without publishing a premature ACK.
+        for tracked in self._inflight.values():
+            if COMMAND_EXPECTED_STATES.get(tracked.message.command) == normalized_state:
+                tracked.state_confirmed = True
         completed_ids: list[str] = []
 
         for cmd_id, pending in self._pending_state_commands.items():
@@ -578,6 +617,8 @@ class CommandProcessor(
             return
 
         async def send_ack() -> None:
+            if pending.command_id not in self._inflight:
+                return
             try:
                 await self._publish_ack(
                     pending.command_name,
@@ -619,34 +660,8 @@ class CommandProcessor(
         """Get number of commands awaiting state confirmation."""
         return len(self._pending_state_commands)
 
-    def _remember_history(
-        self,
-        command_id: Optional[str],
-        *,
-        status: str,
-        stage: str,
-        error_code: Optional[str],
-        error_message: Optional[str],
-    ) -> None:
-        if not command_id:
-            return
-        self._idempotency.mark_processed(
-            command_id,
-            status=status,
-            stage=stage,
-            error_code=error_code,
-            error_message=error_message,
-        )
-
     async def _replay_duplicate(self, command_name: str, command_id: str) -> bool:
-        """Check if command is a duplicate and replay cached ACK if so.
-
-        Uses the idempotency guard (TTL-based) as primary check,
-        falls back to legacy history for backward compatibility.
-
-        Per ADR-0013 Appendix D, duplicate ACKs include 'skipped: true'.
-        """
-        # Primary: Check idempotency guard (TTL-based)
+        """Replay a terminal result without executing or renewing its expiry."""
         cached = self._idempotency.get_cached_result(command_id)
         if cached is not None:
             LOGGER.info(
@@ -661,6 +676,7 @@ class CommandProcessor(
                 stage=cached.stage,
                 error_code=cached.error_code,
                 error_message=cached.error_message,
+                result=cached.result,
                 skipped=True,  # ADR-0013 Appendix D: indicate duplicate detection
             )
             return True
@@ -677,82 +693,23 @@ class CommandProcessor(
         Called during agent shutdown/restart to notify cloud that
         commands will not be completed.
         """
-        # Abandon regular inflight commands. Per-item guard: a single failed
-        # ACK (e.g. MQTT down — the usual reason we're abandoning) must not
-        # strand the remaining commands without any notification.
-        if self._inflight:
-            items = list(self._inflight.values())
-            self._inflight.clear()
-
-            ack_failures = 0
-            for tracked in items:
-                try:
-                    await self._publish_ack(
-                        tracked.command_name,
-                        tracked.message.command_id,
-                        "failed",
-                        stage="execution",
-                        error_code="agent_restart",
-                        error_message=reason,
-                    )
-                    self._record_command_state(
-                        tracked.message,
-                        "abandoned",
-                        details={
-                            "reason": "agent_restart",
-                            "detail": reason,
-                        },
-                    )
-                except Exception:
-                    ack_failures += 1
-                    LOGGER.exception(
-                        "Failed to abandon inflight command %s",
-                        tracked.message.command_id[:8],
-                    )
-            if ack_failures:
-                LOGGER.warning(
-                    "Abandoned %d inflight commands; %d ACK/record failures",
-                    len(items),
-                    ack_failures,
+        # Commands pending confirmation are also in flight. Take ownership
+        # once so a disconnect cannot publish two terminal ACKs for one ID.
+        commands = {**self._inflight, **self._pending_state_commands}
+        self._inflight.clear()
+        self._pending_state_commands.clear()
+        for command_id, tracked in commands.items():
+            try:
+                await self._publish_ack(
+                    tracked.command_name, command_id, "failed", stage="execution",
+                    error_code="agent_restart", error_message=reason,
                 )
-
-        # Abandon pending state commands
-        if self._pending_state_commands:
-            pending_items = list(self._pending_state_commands.values())
-            self._pending_state_commands.clear()
-
-            ack_failures = 0
-            for pending in pending_items:
-                try:
-                    await self._publish_ack(
-                        pending.command_name,
-                        pending.command_id,
-                        "failed",
-                        stage="execution",
-                        error_code="agent_restart",
-                        error_message=reason,
-                    )
-                    self._record_command_state(
-                        pending.message,
-                        "abandoned",
-                        details={
-                            "reason": "agent_restart",
-                            "detail": reason,
-                            "expectedState": pending.expected_state,
-                        },
-                    )
-                except Exception:
-                    ack_failures += 1
-                    LOGGER.exception(
-                        "Failed to abandon pending-state command %s",
-                        pending.command_id[:8],
-                    )
-            if ack_failures:
-                LOGGER.warning(
-                    "Abandoned %d pending-state commands; %d ACK/record failures",
-                    len(pending_items),
-                    ack_failures,
-                )
+                details = {"reason": "agent_restart", "detail": reason}
+                if isinstance(tracked, _PendingStateCommand):
+                    details["expectedState"] = tracked.expected_state
+                self._record_command_state(tracked.message, "abandoned", details=details)
+            except Exception:
+                LOGGER.exception("Failed to abandon command %s", command_id[:8])
 
     async def _execute(self, message: CommandMessage) -> Optional[Dict[str, Any]]:
         """Execute a command and return result details.
@@ -888,7 +845,7 @@ class CommandProcessor(
                 ack_payload["reason"] = reason
 
         # Include execution result data (e.g., capture details, uploaded file info)
-        if result:
+        if result is not None:
             ack_payload["result"] = result
 
         # Build $-prefix envelope (D16) — $ts serves as acknowledgedAt, no separate timestamps object
@@ -909,13 +866,14 @@ class CommandProcessor(
         # cloud-side retry is still answered from the cached result via
         # _replay_duplicate instead of falling into the silent inflight-drop
         # path — and the buffered publish goes out on reconnect.
-        if stage_value == "execution":
-            self._remember_history(
+        if stage_value == "execution" and effective_command_id and not skipped:
+            self._idempotency.mark_processed(
                 effective_command_id,
                 status=status,
                 stage=stage_value,
                 error_code=error_code,
                 error_message=error_message,
+                result=result,
             )
 
         try:

@@ -18,13 +18,35 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 LOGGER = logging.getLogger(__name__)
+
+
+_SENSITIVE_FIELDS = {
+    "authorization", "apikey", "password", "token", "accesstoken", "refreshtoken",
+    "credentials", "secret", "signature", "parameters", "headers",
+}
+_SECRET_TEXT = re.compile(r"(?i)\b(?:https?://|bearer\s+)\S+")
+
+
+def _cache_value(value: Any) -> Any:
+    """Copy JSON result metadata without retaining request credentials or URLs."""
+    if isinstance(value, str):
+        return _SECRET_TEXT.sub("[redacted]", value)
+    if isinstance(value, dict):
+        return {
+            key: _cache_value(item) for key, item in value.items()
+            if str(key).lower().replace("_", "").replace("-", "") not in _SENSITIVE_FIELDS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_cache_value(item) for item in value]
+    return value
 
 
 @dataclass(slots=True)
@@ -37,6 +59,7 @@ class ProcessedCommand:
     processed_at: datetime
     error_code: Optional[str] = None
     error_message: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
 
 
 class CommandIdempotencyGuard:
@@ -85,10 +108,8 @@ class CommandIdempotencyGuard:
             state_path: Optional path to persist processed entries across
                 process restarts (audit A-08). When set, the guard loads
                 non-expired entries on init and writes the dict on every
-                ``mark_processed`` call. The file is non-secret operational
-                state (command IDs + terminal status + timestamps) but is
-                still chmod'd ``0o600`` for hygiene because it lives in
-                the same directory as device credentials. Set to ``None``
+                mark_processed call. It contains per-command outcomes and
+                result metadata. The file is created with mode 0600. Set to None
                 to keep the legacy in-memory-only behaviour (used by tests).
         """
         self._processed: Dict[str, ProcessedCommand] = {}
@@ -133,13 +154,9 @@ class CommandIdempotencyGuard:
         stage: str,
         error_code: Optional[str] = None,
         error_message: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """
-        Mark a command as successfully processed.
-
-        Call this AFTER the command has been executed and ACK sent.
-        The status is stored for replay if the cloud retries.
-        """
+        """Save the terminal ACK before handoff to MQTT."""
         # Check if we need cleanup before adding
         self._maybe_cleanup()
 
@@ -149,7 +166,8 @@ class CommandIdempotencyGuard:
             stage=stage,
             processed_at=datetime.now(timezone.utc),
             error_code=error_code,
-            error_message=error_message,
+            error_message=_cache_value(error_message),
+            result=_cache_value(result),
         )
         LOGGER.debug(
             "Command %s marked as processed: status=%s, stage=%s",
@@ -229,7 +247,7 @@ class CommandIdempotencyGuard:
             sorted_entries = sorted(
                 self._processed.items(), key=lambda x: x[1].processed_at
             )
-            remove_count = len(sorted_entries) // 2
+            remove_count = max(1, len(sorted_entries) // 2)
             for key, _ in sorted_entries[:remove_count]:
                 del self._processed[key]
             LOGGER.warning(
@@ -287,7 +305,8 @@ class CommandIdempotencyGuard:
                 stage=stage,
                 processed_at=processed_at,
                 error_code=item.get("error_code"),
-                error_message=item.get("error_message"),
+                error_message=_cache_value(item.get("error_message")),
+                result=_cache_value(item["result"]) if isinstance(item.get("result"), dict) else None,
             )
             loaded += 1
         if loaded or dropped:
@@ -306,7 +325,7 @@ class CommandIdempotencyGuard:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
-                "version": 1,
+                "version": 2,
                 "entries": [
                     {
                         "command_id": entry.command_id,
@@ -315,6 +334,7 @@ class CommandIdempotencyGuard:
                         "processed_at": entry.processed_at.isoformat(),
                         "error_code": entry.error_code,
                         "error_message": entry.error_message,
+                        "result": entry.result,
                     }
                     for entry in self._processed.values()
                 ],

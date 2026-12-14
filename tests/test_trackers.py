@@ -1,60 +1,29 @@
+import pytest
+
 from moonraker_owl.telemetry.state_store import MoonrakerStateStore
 from moonraker_owl.telemetry.trackers import PrintSessionTracker
 
 
-def test_has_active_job_when_raw_state_printing() -> None:
-    """Test that printing state is detected as active job."""
-    tracker = PrintSessionTracker()
-
-    result = tracker._has_active_job(
-        raw_state="printing",
-        job_status=None,
-    )
-
-    assert result is True
-
-
-def test_has_active_job_when_raw_state_paused() -> None:
-    """Test that paused state is detected as active job."""
-    tracker = PrintSessionTracker()
-
-    result = tracker._has_active_job(
-        raw_state="paused",
-        job_status=None,
-    )
-
-    assert result is True
-
-
-def test_no_active_job_when_terminal_state() -> None:
-    """Test that cancelled state is not an active job."""
-    tracker = PrintSessionTracker()
-
-    result = tracker._has_active_job(
-        raw_state="cancelled",
-        job_status=None,
-    )
-
-    assert result is False
-
-
-def test_raw_state_printing_is_active_job_regardless_of_job_status() -> None:
-    """Test that raw_state="printing" is active, regardless of stale job_status.
-    
-    Aligned with Mainsail/Obico: trust print_stats.state as authoritative.
-    Even if job_status is stale (e.g., "cancelled" from previous print),
-    we trust raw_state="printing" to indicate an active job.
-    """
-    tracker = PrintSessionTracker()
-
-    # raw_state="printing" should be active, even with stale job_status
-    result = tracker._has_active_job(
-        raw_state="printing",
-        job_status="completed",  # Stale from previous print
-    )
-
-    # With Mainsail-aligned logic: raw_state takes precedence
-    assert result is True
+@pytest.mark.parametrize(
+    "state, history_status, active",
+    [
+        ("printing", None, True),
+        ("paused", None, True),
+        ("cancelled", None, False),
+        ("printing", "completed", True),
+    ],
+)
+def test_print_state_controls_active_session(state, history_status, active):
+    store = MoonrakerStateStore()
+    if history_status:
+        store.ingest({
+            "method": "notify_history_changed",
+            "params": [{"action": "finished", "job": {"status": history_status}}],
+        })
+    store.ingest({"result": {"status": {"print_stats": {"state": state}}}})
+    session = PrintSessionTracker().compute(store)
+    assert session.has_active_job is active
+    assert bool(session.session_id) is active
 
 
 def test_history_event_nested_job_populates_session_identifiers() -> None:

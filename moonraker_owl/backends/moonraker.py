@@ -188,45 +188,13 @@ class MoonrakerBackend(PrinterBackend):
         Returns:
             CommandProcessor instance.
         """
-        # Create S3 upload client for agent-initiated uploads (thumbnail, timelapse, capture)
-        s3_upload = S3UploadClient()
-
-        # Create camera client for task:capture-image command (ADR-0021)
-        # Camera is always initialised when a snapshot URL is available;
-        # cloud-side CaptureConfig controls whether captures are scheduled.
-        camera: CameraClient | None = None
-        image_preprocessor: ImagePreprocessor | None = None
-        snapshot_url = await self._resolve_snapshot_url(config)
-
-        if snapshot_url:
-            camera = CameraClient(
-                snapshot_url=snapshot_url,
-                timeout=config.camera.capture_timeout_seconds,
-                max_retries=config.camera.max_retries,
-            )
-            LOGGER.info("Camera client ready: %s", snapshot_url)
-
-            # Create image preprocessor for resizing/compressing captures (ADR-0024)
-            if config.camera.preprocess_enabled:
-                image_preprocessor = ImagePreprocessor(
-                    target_width=config.camera.preprocess_target_width,
-                    jpeg_quality=config.camera.preprocess_jpeg_quality,
-                    enabled=True,
-                )
-                LOGGER.info(
-                    "Image preprocessing enabled: target_width=%d, jpeg_quality=%d",
-                    config.camera.preprocess_target_width,
-                    config.camera.preprocess_jpeg_quality,
-                )
-        else:
-            LOGGER.info("No snapshot URL available - camera capture unavailable")
-
+        camera, image_preprocessor = await self.create_camera_resources(config)
         return CommandProcessor(
             config,
             self._client,
             mqtt_client,
             telemetry=telemetry,
-            s3_upload=s3_upload,
+            s3_upload=S3UploadClient(),
             camera=camera,
             image_preprocessor=image_preprocessor,
             job_registry=job_registry,
@@ -236,6 +204,26 @@ class MoonrakerBackend(PrinterBackend):
     # -------------------------------------------------------------------------
     # Camera auto-discovery
     # -------------------------------------------------------------------------
+
+    async def create_camera_resources(
+        self, config: "OwlConfig"
+    ) -> tuple[CameraClient | None, ImagePreprocessor | None]:
+        url = await self._resolve_snapshot_url(config)
+        if not url:
+            return None, None
+        settings = config.camera
+        preprocessor = None
+        if settings.preprocess_enabled:
+            preprocessor = ImagePreprocessor(
+                target_width=settings.preprocess_target_width,
+                jpeg_quality=settings.preprocess_jpeg_quality,
+            )
+        camera = CameraClient(
+            snapshot_url=url,
+            timeout=settings.capture_timeout_seconds,
+            max_retries=settings.max_retries,
+        )
+        return camera, preprocessor
 
     async def _resolve_snapshot_url(self, config: "OwlConfig") -> Optional[str]:
         """Resolve the camera snapshot URL, using auto-discovery if configured.

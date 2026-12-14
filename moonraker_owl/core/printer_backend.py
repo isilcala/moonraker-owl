@@ -20,6 +20,8 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from ..adapters.camera import CameraClient
+    from ..adapters.image_preprocessor import ImagePreprocessor
     from ..commands import CommandProcessor
     from ..config import OwlConfig
     from ..telemetry import TelemetryPublisher
@@ -144,6 +146,10 @@ class PrinterBackend(Protocol):
             Configured TelemetryPublisher instance.
         """
         ...
+
+    async def create_camera_resources(
+        self, config: "OwlConfig"
+    ) -> tuple[CameraClient | None, ImagePreprocessor | None]: ...
 
     async def create_command_processor(
         self,

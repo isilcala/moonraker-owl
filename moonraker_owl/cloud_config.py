@@ -10,6 +10,7 @@ See ADR-0040 §Decision 4 for transport design.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -173,8 +174,10 @@ class CloudConfigManager:
         token_provider: Callable[[], Optional[str]],
         lkg_path: Optional[Path] = None,
         http_session: Optional[aiohttp.ClientSession] = None,
+        prepare_update: Optional[ConfigChangeCallback] = None,
     ) -> None:
         self._config = config
+        self._prepare_update = prepare_update
         self._device_id = device_id
         self._base_url = base_url.rstrip("/")
         self._token_provider = token_provider
@@ -307,6 +310,16 @@ class CloudConfigManager:
                     new_etag = resp.headers.get("ETag")
 
                     snake_data = _snake_dict(data)
+                    # Validate the whole response off to the side. Keep the live
+                    # config, ETag and LKG unchanged if a resource cannot be built.
+                    candidate = copy.deepcopy(self._config)
+                    apply_cloud_config(candidate, snake_data)
+                    if self._prepare_update:
+                        try:
+                            await self._prepare_update(candidate)
+                        except Exception:
+                            LOGGER.exception("Cloud config preparation failed")
+                            return False
                     apply_cloud_config(self._config, snake_data)
 
                     self._state.etag = new_etag

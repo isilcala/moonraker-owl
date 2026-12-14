@@ -1,7 +1,6 @@
 """Tests for the telemetry publisher."""
 
 import asyncio
-import copy
 import gzip
 import json
 import time
@@ -900,8 +899,10 @@ def test_new_print_after_cancel_shows_printing_not_cancelled() -> None:
     session = tracker.compute(store)
     # raw_state is now "printing" - this is what Mainsail trusts
     assert session.raw_state == "printing"
-    # job_status may still be stale, but we don't use it for override
-    assert session.job_status == "cancelled"  # Stale from previous print
+    # The previous cancellation cannot identify or close this new print.
+    assert session.job_status is None
+    assert session.moonraker_job_id is None
+    assert session.session_id and session.session_id != "job-0005GG"
     # has_active_job is True because raw_state="printing" (Mainsail-aligned)
     assert session.has_active_job is True
     assert session.progress_percent == 1.0
@@ -2210,40 +2211,12 @@ def test_forced_interval_tracks_watch_mode() -> None:
     assert reverted_schedule.forced_interval == pytest.approx(idle_interval, rel=1e-6)
 
 
-def test_reset_runtime_state_requeues_previous_snapshot() -> None:
-    moonraker = FakeMoonrakerClient({"result": {"status": {}}})
-    mqtt = FakeMQTTClient()
-    config = build_config(sensors_interval_seconds=30.0)
-
-    publisher = TelemetryPublisher(config, moonraker, mqtt, poll_specs=())
-
-    snapshot = {
-        "result": {
-            "status": {
-                "print_stats": {"state": "standby"},
-                "temperature_sensor extruder": {
-                    "temperature": 25.0,
-                    "target": 0.0,
-                },
-            }
-        }
-    }
-
-    publisher._last_payload_snapshot = copy.deepcopy(snapshot)
-    publisher._current_mode = "watch"
-    publisher._pending_payload = None
-    publisher._pending_channels.clear()  # type: ignore[attrdefined]
-
+def test_reset_runtime_state_does_not_replay_previous_notification() -> None:
+    publisher = TelemetryPublisher(build_config(), FakeMoonrakerClient({}), FakeMQTTClient())
+    publisher._last_payload_snapshot = {"method": "notify_history_changed", "params": []}
     publisher._reset_runtime_state()
-
-    assert publisher._pending_payload == snapshot
-    pending_channels = publisher._pending_channels  # type: ignore[attrdefined]
-    assert {"status", "sensors"}.issubset(pending_channels.keys())
-    for channel in ("status", "sensors"):
-        entry = pending_channels[channel]
-        assert entry.forced is True
-        assert entry.respect_cadence is False
-    assert publisher._last_payload_snapshot == snapshot
+    assert publisher._last_payload_snapshot is None
+    assert publisher._force_full_channels_after_reset == {"status", "sensors"}
 
 
 def test_reset_runtime_state_preserves_print_state_when_requested() -> None:
@@ -3802,11 +3775,8 @@ async def test_background_tasks_discarded_after_completion() -> None:
 
 
 @pytest.mark.asyncio
-async def test_history_notification_enqueued_after_query_normally() -> None:
-    """Normal path: the queried snapshot is enqueued BEFORE the raw
-    notification, so the worker merges final print_stats before the history
-    event and the terminal event carries final print_duration/filament_used
-    (the terminal event is emitted exactly once)."""
+async def test_history_notification_includes_queried_statistics_atomically() -> None:
+    """A single observation must carry final stats and history identity."""
     moonraker = FakeMoonrakerClient({"result": {"status": {}}})
     mqtt = FakeMQTTClient()
     config = build_config()
@@ -3829,10 +3799,7 @@ async def test_history_notification_enqueued_after_query_normally() -> None:
 
     await publisher._handle_moonraker_update(history_payload)
 
-    first = publisher._queue.get_nowait()
-    second = publisher._queue.get_nowait()
-    assert first is queried_snapshot
-    assert second is history_payload
+    assert list(publisher._queue) == [{**queried_snapshot, **history_payload}]
 
 
 @pytest.mark.asyncio
@@ -3863,4 +3830,4 @@ async def test_history_notification_survives_callback_cancellation() -> None:
     with pytest.raises(asyncio.CancelledError):
         await publisher._handle_moonraker_update(history_payload)
 
-    assert publisher._queue.get_nowait() is history_payload
+    assert list(publisher._queue) == [history_payload]

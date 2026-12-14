@@ -455,7 +455,7 @@ async def test_cleanup_loop_expires_stuck_pending_commands(config):
     processor = CommandProcessor(config, moonraker, mqtt)
     # Make the sweep fire almost immediately for the test.
     processor._cleanup_interval_seconds = 0.01
-    processor._command_timeout_seconds = 0.0  # expire on next sweep
+    config.commands.ack_timeout_seconds = 0.0  # expire on next sweep
 
     await processor.start()
     assert processor._cleanup_task is not None

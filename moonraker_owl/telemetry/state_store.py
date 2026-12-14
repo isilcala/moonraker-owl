@@ -277,9 +277,23 @@ class MoonrakerStateStore:
 
         incoming = dict(section)
         existing = self._sections.get(name)
+        starting = (name == "print_stats" and incoming.get("state") in ("printing", "paused")
+                    and self.print_state not in ("printing", "paused"))
+        if starting:
+            history = self.get("history_event")
+            if history and history.data.get("action") == "finished":
+                self._sections.pop("history_event")
         if existing is not None:
             baseline_dict = dict(existing.data)
             base: Dict[str, Any] = copy.deepcopy(baseline_dict)
+            if starting:
+                for key in ("history_id", "historyId", "job_id", "jobId"):
+                    base.pop(key, None)
+            if (name == "print_stats" and self.print_state in ("printing", "paused")
+                    and incoming.get("state") in ("complete", "completed", "cancelled", "error", "standby")):
+                history = self.get("history_event")
+                if history and history.data.get("action") == "added":
+                    self._sections.pop("history_event")
             deep_merge(base, incoming)
 
             if base == baseline_dict:
@@ -397,7 +411,7 @@ class MoonrakerStateStore:
         }
 
         We store this as timelapse_event section and let the orchestrator
-        detect when action=render and status=success to emit TIMELAPSE_READY.
+        detect successful renders for the timelapse uploader.
         
         Unlike history_event, we always replace since each timelapse event
         is a discrete notification (not incremental state updates).

@@ -99,8 +99,8 @@ class EventCollector:
         self._dropped_overflow_total = 0
         self._last_overflow_warn_at = float("-inf")
 
-        # Legacy pending list for backward compatibility
-        self._pending: List[Dict[str, Any]] = []
+        # A failed MQTT handoff can delay draining command events indefinitely.
+        self._pending: Deque[Dict[str, Any]] = deque(maxlen=max_queue_size)
 
         # Token bucket rate limiting state
         self._tokens = float(self._config.burst_size)
@@ -137,7 +137,7 @@ class EventCollector:
                 event.session_id[:8] if event.session_id else "none",
             )
 
-    def _note_overflow(self, queue: Deque[Event], label: str) -> None:
+    def _note_overflow(self, queue: Deque[Any], label: str) -> None:
         """Count and (rate-limited) warn when appending would evict the oldest event."""
         if len(queue) < self._max_queue_size:
             return
@@ -232,6 +232,7 @@ class EventCollector:
             payload["sessionId"] = session_id
         if details:
             payload["data"].update(details)
+        self._note_overflow(self._pending, "Command")
         self._pending.append(payload)
 
     def drain(self) -> List[Dict[str, Any]]:

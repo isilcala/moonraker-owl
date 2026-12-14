@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Optional, Set, TYPE_CHECKING
@@ -32,10 +34,23 @@ def _normalize_active_extruder(value: Any) -> Optional[str]:
 class ChannelPayload:
     channel: str
     payload: Dict[str, Any]
-    session_id: str
+    session_id: Optional[str]
     observed_at: datetime
     forced: bool
     is_delta: bool = False  # When True, NexusService should merge with previous payload
+
+
+@dataclass
+class _CompletedPrint:
+    session_id: Optional[str]
+    filename: Optional[str]
+    job_id: Optional[str]
+    observed_at: datetime
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+
+
+_RENDER_TIMEOUT_SECONDS = 300
 
 
 class TelemetryOrchestrator:
@@ -102,16 +117,8 @@ class TelemetryOrchestrator:
         # Timelapse event deduplication
         self._last_timelapse_filename: Optional[str] = None
 
-        # Track last completed job for timelapse correlation
-        # When a job ends, we save its info so timelapse (which renders after job ends)
-        # can still be correlated to the correct job
-        self._last_completed_job_session_id: Optional[str] = None
-        self._last_completed_job_filename: Optional[str] = None
-        self._last_completed_moonraker_job_id: Optional[str] = None
-        # Print timing from Moonraker history API (for timelapse:ready event)
-        # These are set by TelemetryPublisher when print completes
-        self._last_completed_print_start_time: Optional[float] = None  # Unix timestamp
-        self._last_completed_print_end_time: Optional[float] = None  # Unix timestamp
+        self._pending_renders: deque[_CompletedPrint] = deque(maxlen=8)
+        self._poll_generation = 0
         # Track moonraker_job_id while printing (before terminal state)
         self._last_moonraker_job_id: Optional[str] = None
 
@@ -121,7 +128,7 @@ class TelemetryOrchestrator:
         self._timelapse_poll_requested: bool = False
         self._timelapse_poll_started_at: Optional[datetime] = None
         self._timelapse_poll_abandoned: bool = False  # True after timeout, prevents restart
-        self._timelapse_known_files: Set[str] = set()
+        self._timelapse_known_files: Optional[Set[str]] = None
         # Track the last processed timelapse event timestamp to avoid re-processing
         # the same event on every ingest() call (state store keeps events until replaced)
         self._last_timelapse_event_observed_at: Optional[datetime] = None
@@ -175,26 +182,26 @@ class TelemetryOrchestrator:
         """
         self._on_print_state_changed = callback
 
-    def set_completed_job_timing(
-        self, start_time: Optional[float], end_time: Optional[float]
-    ) -> None:
-        """Set print timing from Moonraker history API for timelapse correlation.
-
-        Called by TelemetryPublisher after fetching job history when a print completes.
-        These timestamps are included in the timelapse:ready event for time-window
-        based job matching on the cloud side.
-
-        Args:
-            start_time: Unix timestamp when the print started (from history API)
-            end_time: Unix timestamp when the print ended (from history API)
-        """
-        self._last_completed_print_start_time = start_time
-        self._last_completed_print_end_time = end_time
-        LOGGER.debug(
-            "Set completed job timing: start_time=%s, end_time=%s",
-            start_time,
-            end_time,
-        )
+    def set_completed_job_timing(self, session_id: Optional[str], job: Dict[str, Any]) -> None:
+        """A latest-history lookup can already refer to a different run."""
+        if not session_id or job.get("status") not in ("complete", "completed"):
+            return
+        match = next((r for r in self._pending_renders if r.session_id == session_id), None)
+        if not match or match.filename != job.get("filename"):
+            return
+        if match.job_id:
+            if match.job_id != job.get("job_id"):
+                return
+        else:
+            # A filename alone is insufficient for consecutive runs of the same file.
+            end = job.get("end_time")
+            if (not isinstance(end, (float, int))
+                    or abs(end - match.observed_at.timestamp()) > 5
+                    or sum(r.filename == match.filename for r in self._pending_renders) != 1):
+                return
+            match.job_id = job.get("job_id")
+        match.start_time = job.get("start_time")
+        match.end_time = job.get("end_time")
 
     # Note: set_thumbnail_url has been removed.
     # Thumbnail URLs are now pushed via SignalR after upload ACK processing.
@@ -212,7 +219,7 @@ class TelemetryOrchestrator:
             # preserved across the restart, so the not-yet-published event
             # backlog must survive too instead of being silently discarded.
             self.events.reset()
-        self.session_tracker = PrintSessionTracker()
+            self.session_tracker = PrintSessionTracker()
         self.heater_monitor = HeaterMonitor()
         self._sensors_mode = "idle"
         self._sensors_interval_seconds = 30.0
@@ -241,10 +248,10 @@ class TelemetryOrchestrator:
                 if isinstance(session.job_status, str)
                 else None
             )
-            self._last_moonraker_job_id = session.moonraker_job_id
+            self._last_moonraker_job_id = session.moonraker_job_id or self._last_moonraker_job_id
             # If we're in a terminal state, mark terminal event as already emitted
             # to prevent duplicate events after token renewal
-            self._terminal_event_emitted = self._last_print_state in (
+            self._terminal_event_emitted = self._terminal_event_emitted or self._last_print_state in (
                 "complete", "completed", "cancelled", "error"
             )
             LOGGER.debug(
@@ -269,17 +276,12 @@ class TelemetryOrchestrator:
             self._terminal_event_emitted = False
             self._last_moonraker_job_id = None
             self._last_timelapse_filename = None
-            # Reset completed job tracking (timelapse correlation)
-            self._last_completed_job_session_id = None
-            self._last_completed_job_filename = None
-            self._last_completed_moonraker_job_id = None
-            self._last_completed_print_start_time = None
-            self._last_completed_print_end_time = None
+            self._pending_renders.clear()
             # Reset timelapse polling state
             self._timelapse_poll_requested = False
             self._timelapse_poll_started_at = None
             self._timelapse_poll_abandoned = False  # Allow polling for new jobs
-            self._timelapse_known_files = set()
+            self._timelapse_known_files = None
             self._last_timelapse_event_observed_at = None
         # Deduplication for job update logging
         self._last_job_update_signature: Optional[tuple] = None
@@ -301,6 +303,12 @@ class TelemetryOrchestrator:
 
         # Detect state changes and generate events
         self._detect_state_changes()
+
+    @property
+    def active_session_id(self) -> Optional[str]:
+        if self._terminal_event_emitted or self._last_print_state not in ("printing", "paused"):
+            return None
+        return self._last_session_id
 
     def set_sensors_mode(
         self, *, mode: str, interval_seconds: float, watch_window_expires: Optional[datetime]
@@ -324,6 +332,7 @@ class TelemetryOrchestrator:
         self,
         *,
         forced_channels: Optional[Iterable[str]] = None,
+        include_events: bool = True,
     ) -> Dict[str, ChannelPayload]:
         observed_at = self._clock()
         forced: Set[str] = set(forced_channels or ())
@@ -368,7 +377,7 @@ class TelemetryOrchestrator:
             force_emit="sensors" in forced,
         )
         events_payload = self.events_selector.build(
-            events=self.events.drain(),
+            events=self.events.drain() if include_events else [],
             observed_at=observed_at,
         )
         objects_payload = self.objects_selector.build(
@@ -419,7 +428,7 @@ class TelemetryOrchestrator:
         # Harvest alert events (P0/P1 lifecycle) and add to events channel.
         # Events channel bypasses cadence controller entirely - it is purely
         # event-driven with rate limiting handled by EventCollector's token bucket.
-        alert_events = self.events.harvest()
+        alert_events = self.events.harvest() if include_events else []
         if alert_events:
             alert_payload = self._build_alert_events_payload(alert_events)
             # Merge with existing events or create new channel payload
@@ -455,7 +464,7 @@ class TelemetryOrchestrator:
         snapshot = self.store.export_state()
         try:
             self.store.ingest(status_override)
-            session = self.session_tracker.compute(self.store)
+            session = copy.copy(self.session_tracker).compute(self.store)
             observed_at = self._clock()
             status_payload = self.status_selector.build(
                 self.store, session, self.heater_monitor, observed_at
@@ -595,255 +604,80 @@ class TelemetryOrchestrator:
         )
 
     def _detect_print_state_change(self) -> None:
-        """Detect print state transitions and record P1 events.
-
-        Detection sources (in order of priority):
-        1. job_status transitions to terminal states (completed/cancelled/error)
-           - This is the most reliable source since history_event is updated
-             even when print_stats.state doesn't transition properly
-        2. print_stats.state transitions defined in PRINT_STATE_TRANSITIONS
-
-        Aligned with Mainsail's approach: use print_stats.state for print lifecycle,
-        use history_event only for terminal status confirmation.
-        """
-        current_state = self.store.print_state
-        filename = self.store.print_filename
-
-        # Track filename for events
-        if filename:
-            self._last_filename = filename
-
-        # Compute session info (includes job_status from history_event)
+        previous = self._last_print_state
+        current = self.store.print_state
+        self._last_print_state = current
         session = self.session_tracker.compute(self.store)
-        current_session_id = session.session_id
-        current_job_status = (
-            session.job_status.lower()
-            if isinstance(session.job_status, str)
-            else None
-        )
-
-        # === Priority 1: Detect terminal events via job_status ===
-        # This catches cases where print_stats.state stays 'printing' but
-        # the job has actually ended (history_event updates first)
-        terminal_event = self._detect_job_status_terminal(
-            current_job_status, session
-        )
-        if terminal_event:
-            self._last_job_status = current_job_status
-            self._last_print_state = current_state
-            if current_session_id:
-                self._last_session_id = current_session_id
-            if session.moonraker_job_id:
-                self._last_moonraker_job_id = session.moonraker_job_id
-            return
-
-        # Update job_status tracking
-        self._last_job_status = current_job_status
-
-        # Update session tracking
-        if current_session_id:
-            self._last_session_id = current_session_id
-        # Track moonraker_job_id while printing for timelapse correlation
+        if self.store.print_filename:
+            self._last_filename = self.store.print_filename
+        if session.session_id and session.session_id != self._last_session_id:
+            if self._terminal_event_emitted and session.history_action == "added":
+                previous = None
+            self._last_session_id = session.session_id
+            self._last_moonraker_job_id = None
         if session.moonraker_job_id:
             self._last_moonraker_job_id = session.moonraker_job_id
 
-        # === Priority 2: Standard print_stats.state-based detection ===
-        # Aligned with Mainsail: only use print_stats.state transitions
-        if current_state == self._last_print_state:
-            return
+        # History can finish a job before print_stats catches up. Both paths
+        # share the same deduplication, command confirmation and event context.
+        old_status, self._last_job_status = self._last_job_status, session.job_status
+        event_name = None
+        if (session.job_status != old_status
+                and old_status in {None, "in_progress", "printing", "paused"}):
+            event_name = {
+                "completed": EventName.PRINT_COMPLETED,
+                "complete": EventName.PRINT_COMPLETED,
+                "cancelled": EventName.PRINT_CANCELLED,
+                "canceled": EventName.PRINT_CANCELLED,
+                "error": EventName.PRINT_FAILED,
+            }.get(session.job_status)
 
-        old_state = self._last_print_state
-        self._last_print_state = current_state
-
-        # Notify command processor of state change
-        if self._on_print_state_changed and current_state:
-            try:
-                self._on_print_state_changed(current_state)
-            except Exception:
-                LOGGER.exception("Error in print state callback")
-
-        # Look up event type from transition
-        event_name = PRINT_STATE_TRANSITIONS.get((old_state, current_state))
+        if current != previous and current:
+            self._notify_print_state(current)
+        if event_name == EventName.PRINT_CANCELLED and current != "cancelled":
+            self._notify_print_state("cancelled")
+        if event_name is None:
+            event_name = PRINT_STATE_TRANSITIONS.get((previous, current))
         if not event_name:
             return
+        if event_name in {EventName.PRINT_STARTED, EventName.PRINT_RESUMED}:
+            if self.store.klippy_state in ("shutdown", "error"):
+                return
+        if event_name == EventName.PRINT_STARTED:
+            self._terminal_event_emitted = False
+            self._last_filename = session.job_name
 
-        # === Guard: Don't emit PRINT_STARTED/PRINT_RESUMED during klippy shutdown ===
-        # When klippy is shutdown/error, Moonraker may return stale print_stats.state
-        # (e.g., "printing") from HTTP queries, but this is not a real state change.
-        # Only allow terminal events (PRINT_FAILED) during shutdown.
-        klippy_state = self.store.klippy_state
-        is_klippy_down = klippy_state in ("shutdown", "error")
-        is_start_or_resume = event_name in {
-            EventName.PRINT_STARTED,
-            EventName.PRINT_RESUMED,
+        terminal = event_name in {
+            EventName.PRINT_COMPLETED, EventName.PRINT_CANCELLED, EventName.PRINT_FAILED,
         }
-        if is_klippy_down and is_start_or_resume:
-            return
-
-        # Check if this is a terminal event and if we've already emitted one
-        # This prevents duplicate events when both print_stats.state and
-        # history_event.job.status transition to terminal states
-        is_terminal = event_name in {
-            EventName.PRINT_COMPLETED,
-            EventName.PRINT_CANCELLED,
-            EventName.PRINT_FAILED,
-        }
-        if is_terminal:
+        if terminal:
             if self._terminal_event_emitted:
                 return
-            # Mark terminal event as emitted
             self._terminal_event_emitted = True
-            # Save job info for timelapse correlation
-            # Timelapse renders after print ends, so we need to remember the job.
-            # IMPORTANT: session.session_id may already be None when state becomes
-            # terminal (session_tracker returns empty session for terminal states).
-            # Use _last_session_id as fallback - it was saved while still printing.
-            effective_session = session.session_id or self._last_session_id
-            # Use moonraker_job_id from session or fallback to _last_moonraker_job_id
-            effective_job_id = session.moonraker_job_id or self._last_moonraker_job_id
-            if effective_session or effective_job_id:
-                self._last_completed_job_session_id = effective_session
-                self._last_completed_job_filename = self._last_filename
-                self._last_completed_moonraker_job_id = effective_job_id
-                LOGGER.debug(
-                    "Saved completed job info for timelapse (via state): session_id=%s, moonraker_job_id=%s, filename=%s",
-                    effective_session,
-                    effective_job_id,
-                    self._last_filename,
-                )
+            if event_name == EventName.PRINT_COMPLETED:
+                now = self._clock()
+                while self._pending_renders and (
+                    now - self._pending_renders[0].observed_at
+                ).total_seconds() >= _RENDER_TIMEOUT_SECONDS:
+                    self._pending_renders.popleft()
+                self._pending_renders.append(_CompletedPrint(
+                    self._last_session_id, self._last_filename, self._last_moonraker_job_id, now,
+                ))
+                self._begin_timelapse_poll(now)
 
-            # Proactively start timelapse polling after SUCCESSFUL print completion only.
-            # moonraker-timelapse only renders when print completes successfully,
-            # so we don't poll for cancelled/failed prints.
-            if (
-                event_name == EventName.PRINT_COMPLETED
-                and not self._timelapse_poll_requested
-                and not self._timelapse_poll_abandoned
-            ):
-                LOGGER.info(
-                    "Print completed successfully (via state) - enabling proactive timelapse polling"
-                )
-                self._timelapse_poll_requested = True
-                self._timelapse_poll_started_at = self._clock()
-        elif event_name == EventName.PRINT_STARTED:
-            # Reset terminal event flag when a new print starts
-            self._terminal_event_emitted = False
-
-        # Build event with context data
-        event = Event(
+        self.events.record(Event(
             event_name=event_name,
             message=self._build_print_event_message(event_name),
-            session_id=session.session_id,
+            session_id=self._last_session_id if terminal else session.session_id,
             data=self._build_print_event_data(event_name, session),
-        )
+        ))
 
-        self.events.record(event)
-
-    def _detect_job_status_terminal(
-        self,
-        current_job_status: Optional[str],
-        session: "SessionInfo",
-    ) -> bool:
-        """Detect terminal events via job_status transition.
-
-        This is the primary detection method for print completion since
-        history_event.status updates reliably even when print_stats.state
-        doesn't transition as expected.
-
-        Args:
-            current_job_status: Current job_status from history_event (lowercase)
-            session: Current session info
-
-        Returns:
-            True if a terminal event was detected and recorded
-        """
-        if not current_job_status:
-            return False
-
-        # Skip if job_status hasn't changed
-        if current_job_status == self._last_job_status:
-            return False
-
-        # Map job_status to event names
-        job_status_events = {
-            "completed": EventName.PRINT_COMPLETED,
-            "complete": EventName.PRINT_COMPLETED,
-            "cancelled": EventName.PRINT_CANCELLED,
-            "canceled": EventName.PRINT_CANCELLED,
-            "error": EventName.PRINT_FAILED,
-        }
-
-        event_name = job_status_events.get(current_job_status)
-        if not event_name:
-            return False
-
-        # Check if we've already emitted a terminal event
-        # This prevents duplicate events when both print_stats.state and
-        # history_event.job.status transition to terminal states
-        if self._terminal_event_emitted:
-            return False
-
-        # Only emit if we were previously in an active state or unknown (None)
-        # None -> terminal is valid (first completion after agent start or during active print)
-        active_states = {"in_progress", "printing", "paused"}
-        was_active = self._last_job_status in active_states
-
-        if not was_active and self._last_job_status is not None:
-            # If we weren't in an active state, skip (e.g., startup recovery)
-            return False
-
-        LOGGER.info(
-            "Print terminal event detected via job_status: %s -> %s (file=%s)",
-            self._last_job_status,
-            current_job_status,
-            self._last_filename,
-        )
-
-        # Mark terminal event as emitted
-        self._terminal_event_emitted = True
-
-        # Save job info for timelapse correlation
-        # Timelapse renders after print ends, so we need to remember the job.
-        # IMPORTANT: session.session_id may already be None when state becomes
-        # terminal (session_tracker returns empty session for terminal states).
-        # Use _last_session_id as fallback - it was saved while still printing.
-        effective_session = session.session_id or self._last_session_id
-        # Use moonraker_job_id from session or fallback to _last_moonraker_job_id
-        effective_job_id = session.moonraker_job_id or self._last_moonraker_job_id
-        if effective_session or effective_job_id:
-            self._last_completed_job_session_id = effective_session
-            self._last_completed_job_filename = self._last_filename
-            self._last_completed_moonraker_job_id = effective_job_id
-            LOGGER.debug(
-                "Saved completed job info for timelapse (via job_status): session_id=%s, moonraker_job_id=%s, filename=%s",
-                effective_session,
-                effective_job_id,
-                self._last_filename,
-            )
-
-        # Proactively start timelapse polling after SUCCESSFUL print completion only.
-        # moonraker-timelapse only renders when print completes successfully,
-        # so we don't poll for cancelled/failed prints.
-        if (
-            event_name == EventName.PRINT_COMPLETED
-            and not self._timelapse_poll_requested
-            and not self._timelapse_poll_abandoned
-        ):
-            LOGGER.info(
-                "Print completed successfully (via job_status) - enabling proactive timelapse polling"
-            )
-            self._timelapse_poll_requested = True
-            self._timelapse_poll_started_at = self._clock()
-
-        event = Event(
-            event_name=event_name,
-            message=self._build_print_event_message(event_name),
-            session_id=session.session_id,
-            data=self._build_print_event_data(event_name, session),
-        )
-        self.events.record(event)
-        return True
-
+    def _notify_print_state(self, state: str) -> None:
+        if self._on_print_state_changed:
+            try:
+                self._on_print_state_changed(state)
+            except Exception:
+                LOGGER.exception("Error in print state callback")
 
     def _build_print_event_message(self, event_name: EventName) -> str:
         """Build human-readable event message."""
@@ -890,8 +724,8 @@ class TelemetryOrchestrator:
             base_data["filename"] = self._last_filename
         
         # Always include moonrakerJobId if available (critical for job correlation)
-        if session.moonraker_job_id:
-            base_data["moonrakerJobId"] = session.moonraker_job_id
+        if self._last_moonraker_job_id:
+            base_data["moonrakerJobId"] = self._last_moonraker_job_id
 
         if event_name == EventName.PRINT_STARTED:
             if session.remaining_seconds is not None:
@@ -966,278 +800,96 @@ class TelemetryOrchestrator:
         return base_data
 
     def _detect_timelapse_ready(self) -> None:
-        """Detect timelapse render completion from moonraker-timelapse.
-
-        moonraker-timelapse sends notify_timelapse_event when:
-        - action=newframe: Frame captured (we ignore this)
-        - action=render, status=started: Render began (we ignore this)
-        - action=render, status=running: Render in progress (start polling fallback)
-        - action=render, status=success: Render completed (we emit TIMELAPSE_READY)
-        - action=saveframes: Frames saved to zip (we ignore this)
-
-        When render completes successfully, we emit TIMELAPSE_READY event with:
-        - filename: The rendered video filename (e.g., "timelapse_xxx.mp4")
-        - previewImage: The preview image filename (e.g., "timelapse_xxx.jpg")
-        - printFile: The original gcode filename
-        - moonrakerJobId: The Moonraker job ID for correlation
-        - printJobId: The cloud-side PrintJob ID (if available from registry)
-
-        FALLBACK: moonraker-timelapse sometimes fails to send render:success.
-        When we detect render:started or render:running, we start polling the 
-        timelapse file list to detect when a new .mp4 file appears.
-        """
-        timelapse_event = self.store.get("timelapse_event")
-        if timelapse_event is None:
+        event = self.store.get("timelapse_event")
+        if not event or event.observed_at == self._last_timelapse_event_observed_at:
             return
-
-        # Skip if we already processed this exact event (same observed_at timestamp).
-        # The state store keeps events until replaced by a new one, so the same
-        # event would be re-read on every ingest() call without this check.
-        if timelapse_event.observed_at == self._last_timelapse_event_observed_at:
+        self._last_timelapse_event_observed_at = event.observed_at
+        data = event.data
+        if data.get("action") != "render":
             return
-        self._last_timelapse_event_observed_at = timelapse_event.observed_at
+        if data.get("status") in ("started", "running"):
+            if not self._timelapse_poll_abandoned and not self._timelapse_poll_requested:
+                self._begin_timelapse_poll(self._clock())
+        elif data.get("status") == "success":
+            self._emit_timelapse(
+                data.get("filename"), data.get("printfile"), data.get("previewimage"),
+            )
 
-        event_data = timelapse_event.data
-        action = event_data.get("action")
-        status = event_data.get("status")
-        filename = event_data.get("filename")
+    def _begin_timelapse_poll(self, now: datetime) -> None:
+        self._poll_generation += 1
+        self._timelapse_poll_requested = True
+        self._timelapse_poll_started_at = now
+        self._timelapse_poll_abandoned = False
+        self._timelapse_known_files = None
 
-        # When render starts or is running, request polling fallback
-        # Some moonraker-timelapse versions skip "running" and go straight from
-        # "started" to completion without sending "success" notification.
-        # We start polling as early as possible to catch the new file.
-        if action == "render" and status in ("started", "running"):
-            # Don't restart polling if it was abandoned due to timeout
-            if self._timelapse_poll_abandoned:
-                return
-            if not self._timelapse_poll_requested:
-                LOGGER.info(
-                    "Timelapse render %s, enabling polling fallback for completion detection",
-                    status,
-                )
-                self._timelapse_poll_requested = True
-                self._timelapse_poll_started_at = self._clock()
-            return
-
-        # Only process successful render completions
-        if action != "render" or status != "success":
-            return
-
-        # Disable polling since we got the success event
-        self._timelapse_poll_requested = False
-        self._timelapse_poll_started_at = None
-        self._timelapse_poll_abandoned = False  # Reset for next timelapse
-
-        # Deduplicate: skip if we already processed this timelapse
-        if filename and filename == self._last_timelapse_filename:
-            return
-
-        self._last_timelapse_filename = filename
-
-        # Get current session info - session_id may be None if print already ended
-        session = self.session_tracker.compute(self.store)
-
-        # Get moonraker_job_id directly from session or fallback to saved value
-        # The saved value comes from when the print was still active
-        moonraker_job_id: Optional[str] = (
-            session.moonraker_job_id or self._last_completed_moonraker_job_id
-        )
-
-        # Look up cloud-side PrintJobId from registry
-        # The registry is populated by job:registered commands from the server
-        print_job_id: Optional[str] = None
-        # Use print_file from timelapse event, fallback to last completed job's filename
-        print_file = event_data.get("printfile") or self._last_completed_job_filename
-
-        if self._job_registry:
-            # Try to find by filename first (most reliable for post-print events)
-            if print_file:
-                mapping = self._job_registry.find_by_filename(print_file)
-                if mapping:
-                    print_job_id = mapping.print_job_id
-                    # Also get moonraker_job_id from mapping if we didn't have it
-                    if not moonraker_job_id:
-                        moonraker_job_id = mapping.moonraker_job_id
-                    LOGGER.debug(
-                        "Found PrintJob mapping by filename '%s': printJobId=%s",
-                        print_file, print_job_id,
-                    )
-
-            # Fallback: try by moonraker_job_id
-            if not print_job_id and moonraker_job_id:
-                mapping = self._job_registry.find_by_moonraker_job_id(moonraker_job_id)
-                if mapping:
-                    print_job_id = mapping.print_job_id
-                    LOGGER.debug(
-                        "Found PrintJob mapping by moonrakerJobId '%s': printJobId=%s",
-                        moonraker_job_id, print_job_id,
-                    )
-
-        # Build event data
-        data: Dict[str, Any] = {}
-        if filename:
-            data["filename"] = filename
-        preview_image = event_data.get("previewimage")
-        if preview_image:
-            data["previewImage"] = preview_image
-        if print_file:
-            data["printFile"] = print_file
-        if moonraker_job_id:
-            data["moonrakerJobId"] = moonraker_job_id
-        if print_job_id:
-            data["printJobId"] = print_job_id
-        # Include print timing for cloud-side time-window job matching
-        if self._last_completed_print_start_time is not None:
-            data["printStartTime"] = self._last_completed_print_start_time
-        if self._last_completed_print_end_time is not None:
-            data["printEndTime"] = self._last_completed_print_end_time
-
-        LOGGER.info(
-            "Timelapse render complete: %s (printJobId=%s, moonrakerJobId=%s, "
-            "startTime=%s, endTime=%s)",
-            filename,
-            print_job_id or "none",
-            moonraker_job_id or "none",
-            self._last_completed_print_start_time,
-            self._last_completed_print_end_time,
-        )
-
-        # Trigger Agent-Initiated upload via callback
-        if self._on_timelapse_ready is not None:
-            try:
-                self._on_timelapse_ready(data)
-            except Exception:
-                LOGGER.exception("Timelapse ready callback failed")
+    @property
+    def timelapse_poll_generation(self) -> int:
+        return self._poll_generation
 
     def should_poll_timelapse(self) -> bool:
-        """Check if timelapse polling is requested.
-
-        Returns True if we detected render:running but haven't received
-        render:success yet, and polling hasn't timed out (5 minutes max).
-        """
-        if not self._timelapse_poll_requested:
+        if not self._timelapse_poll_requested or self._timelapse_poll_started_at is None:
             return False
-
-        # Timeout after 5 minutes to avoid infinite polling
-        if self._timelapse_poll_started_at:
-            elapsed = (self._clock() - self._timelapse_poll_started_at).total_seconds()
-            if elapsed > 300:  # 5 minutes
-                LOGGER.warning(
-                    "Timelapse polling timed out after %.0f seconds - abandoning",
-                    elapsed,
-                )
-                self._timelapse_poll_requested = False
-                self._timelapse_poll_started_at = None
-                self._timelapse_poll_abandoned = True  # Prevent restart from render:running events
-                return False
-
+        elapsed = (self._clock() - self._timelapse_poll_started_at).total_seconds()
+        if elapsed >= _RENDER_TIMEOUT_SECONDS:
+            LOGGER.warning("Timelapse polling timed out after %.0f seconds", elapsed)
+            self._timelapse_poll_requested = False
+            self._timelapse_poll_started_at = None
+            self._timelapse_poll_abandoned = True
+            return False
         return True
 
-    def set_known_timelapse_files(self, files: Set[str]) -> None:
-        """Set the baseline of known timelapse files for polling detection.
-
-        Called by TelemetryPublisher when starting timelapse polling to
-        establish the baseline of existing files.
-        """
-        self._timelapse_known_files = files
-
     def check_new_timelapse_file(self, current_files: Set[str]) -> Optional[str]:
-        """Check if a new timelapse mp4 file has appeared.
-
-        Compares current files against known files to detect new videos.
-        Returns the filename of the new mp4 file if found, None otherwise.
-        """
+        """Capture a fresh baseline on the first poll of each render."""
+        if self._timelapse_known_files is None:
+            self._timelapse_known_files = current_files
+            return None
         new_files = current_files - self._timelapse_known_files
-        # Look for new .mp4 files (timelapse videos)
-        new_videos = [f for f in new_files if f.lower().endswith(".mp4")]
-
-        if new_videos:
-            # Return the most recently modified one (by filename, as they include timestamp)
-            new_video = sorted(new_videos)[-1]
-            LOGGER.info(
-                "Timelapse polling detected new video: %s (known=%d, current=%d)",
-                new_video,
-                len(self._timelapse_known_files),
-                len(current_files),
-            )
-            return new_video
-
-        return None
+        videos = [f for f in new_files if f.lower().endswith(".mp4")]
+        return videos[0] if len(videos) == 1 else None
 
     def emit_timelapse_from_polling(self, filename: str) -> None:
-        """Emit TIMELAPSE_READY event from polling detection.
+        self._emit_timelapse(filename)
 
-        Called when polling detects a new timelapse video file,
-        bypassing the unreliable notify_timelapse_event mechanism.
-        """
-        # Stop polling and reset all timelapse state
-        self._timelapse_poll_requested = False
-        self._timelapse_poll_started_at = None
-        self._timelapse_poll_abandoned = False  # Reset for next timelapse
-
-        # Deduplicate
-        if filename == self._last_timelapse_filename:
+    def _emit_timelapse(
+        self, filename: Optional[str], print_file: Optional[str] = None,
+        preview: Optional[str] = None,
+    ) -> None:
+        if filename and filename == self._last_timelapse_filename:
+            return
+        matches = [r for r in self._pending_renders if not print_file or r.filename == print_file]
+        if self._pending_renders and len(matches) != 1:
+            LOGGER.warning("Cannot uniquely match video %s to a completed print", filename)
+            return
+        completed = matches[0] if matches else None
+        if completed and filename:
+            self._pending_renders.remove(completed)
+        if not self._pending_renders or not filename:
+            self._timelapse_poll_requested = False
+            self._timelapse_poll_started_at = None
+            self._timelapse_poll_abandoned = False
+        if not filename or (not completed and self.active_session_id):
             return
 
         self._last_timelapse_filename = filename
-        self._timelapse_known_files.add(filename)
-
-        # Get session info for job correlation
-        session = self.session_tracker.compute(self.store)
-
-        # Get moonraker_job_id directly from session or fallback to saved value
-        moonraker_job_id: Optional[str] = (
-            session.moonraker_job_id or self._last_completed_moonraker_job_id
-        )
-
-        # Look up cloud-side PrintJobId from registry
-        print_job_id: Optional[str] = None
-        print_file = self._last_completed_job_filename
-
-        if self._job_registry:
-            if print_file:
-                mapping = self._job_registry.find_by_filename(print_file)
-                if mapping:
-                    print_job_id = mapping.print_job_id
-                    if not moonraker_job_id:
-                        moonraker_job_id = mapping.moonraker_job_id
-
-            if not print_job_id and moonraker_job_id:
-                mapping = self._job_registry.find_by_moonraker_job_id(moonraker_job_id)
-                if mapping:
-                    print_job_id = mapping.print_job_id
-
-        # Build event data
+        if self._timelapse_known_files is not None:
+            self._timelapse_known_files.add(filename)
         data: Dict[str, Any] = {"filename": filename}
-
-        # Derive preview image filename (same name but .jpg extension)
-        if filename.lower().endswith(".mp4"):
-            preview_image = filename[:-4] + ".jpg"
-            data["previewImage"] = preview_image
-
+        if preview:
+            data["previewImage"] = preview
+        if completed:
+            print_file = completed.filename
+            if completed.job_id:
+                data["moonrakerJobId"] = completed.job_id
+                if self._job_registry:
+                    mapping = self._job_registry.find_by_moonraker_job_id(completed.job_id)
+                    if mapping:
+                        data["printJobId"] = mapping.print_job_id
+            if completed.start_time is not None:
+                data["printStartTime"] = completed.start_time
+            if completed.end_time is not None:
+                data["printEndTime"] = completed.end_time
         if print_file:
             data["printFile"] = print_file
-        if moonraker_job_id:
-            data["moonrakerJobId"] = moonraker_job_id
-        if print_job_id:
-            data["printJobId"] = print_job_id
-        # Include print timing for cloud-side time-window job matching
-        if self._last_completed_print_start_time is not None:
-            data["printStartTime"] = self._last_completed_print_start_time
-        if self._last_completed_print_end_time is not None:
-            data["printEndTime"] = self._last_completed_print_end_time
-
-        LOGGER.info(
-            "Timelapse detected via polling: %s (printJobId=%s, moonrakerJobId=%s, "
-            "startTime=%s, endTime=%s)",
-            filename,
-            print_job_id or "none",
-            moonraker_job_id or "none",
-            self._last_completed_print_start_time,
-            self._last_completed_print_end_time,
-        )
-
-        # Trigger Agent-Initiated upload via callback
         if self._on_timelapse_ready is not None:
             try:
                 self._on_timelapse_ready(data)

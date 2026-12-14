@@ -780,3 +780,13 @@ async def test_paho_callbacks_dispatch_event_sets_via_loop_bridge():
     client2._connected_event = asyncio.Event()
     client2._on_connect(Mock(), None, flags, 0)
     await asyncio.wait_for(client2._connected_event.wait(), timeout=1.0)
+
+
+def test_disconnected_publish_reports_refusal_with_buffer_disabled():
+    client = MQTTClient(
+        CloudConfig(broker_host="broker.owl.dev", broker_port=1883),
+        client_id="printer-no-buffer", offline_buffer_size=0,
+    )
+    with pytest.raises(MQTTConnectionError):
+        client.publish("owl/p/events", b"event", buffer_on_failure=True)
+    assert client.offline_buffer_stats()["dropped_total"] == 1

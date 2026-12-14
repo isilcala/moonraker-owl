@@ -734,7 +734,7 @@ def test_timelapse_polling_preserved_across_token_renewal(baseline_snapshot: dic
 
     # Store state before reset (for verification)
     poll_started_at = orchestrator._timelapse_poll_started_at
-    last_completed_job_filename = orchestrator._last_completed_job_filename
+    last_completed_job_filename = orchestrator._pending_renders[-1].filename
 
     # Simulate token renewal: reset with snapshot (preserving print state)
     snapshot = orchestrator.store.export_state()
@@ -747,7 +747,7 @@ def test_timelapse_polling_preserved_across_token_renewal(baseline_snapshot: dic
     assert orchestrator._timelapse_poll_started_at == poll_started_at, (
         "Poll start time should be preserved"
     )
-    assert orchestrator._last_completed_job_filename == last_completed_job_filename, (
+    assert orchestrator._pending_renders[-1].filename == last_completed_job_filename, (
         "Completed job filename should be preserved for timelapse correlation"
     )
 
@@ -781,7 +781,7 @@ def test_timelapse_polling_reset_on_full_reset(baseline_snapshot: dict) -> None:
         "Timelapse polling should be cleared on full reset"
     )
     assert orchestrator._timelapse_poll_started_at is None
-    assert orchestrator._last_completed_job_filename is None
+    assert not orchestrator._pending_renders
 
 
 class TestPrintEventPayloads:

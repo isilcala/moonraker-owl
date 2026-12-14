@@ -21,7 +21,7 @@ from .adapters.thumbnail_uploader import ThumbnailUploader
 from .adapters.timelapse_uploader import TimelapseUploader
 from .backends import MoonrakerBackend
 from .cloud_config import CloudConfigManager
-from .commands import CommandConfigurationError, CommandProcessor
+from .commands import CommandProcessor
 from .config import OwlConfig, load_config, merge_credentials
 from .connection import ConnectionCoordinator, ReconnectReason
 from .core import PrinterBackend, PrinterHealthAssessment
@@ -649,6 +649,7 @@ class MoonrakerOwlApp:
             device_id=device_id,
             base_url=self._config.cloud.base_url,
             token_provider=self._token_manager.get_token,
+            prepare_update=self._prepare_config_update,
         )
         ccm.register_callback(self._on_cloud_config_changed)
         ccm.load_lkg()
@@ -967,7 +968,7 @@ class MoonrakerOwlApp:
             self._moonraker_recovery_lock = lock
 
         async with lock:
-            if not self._moonraker_breaker_tripped and self._telemetry_ready:
+            if not self._moonraker_breaker_tripped and self._telemetry_ready and self._commands_ready:
                 return
 
             # Invalidate camera discovery cache - webcam config may have changed
@@ -1128,10 +1129,7 @@ class MoonrakerOwlApp:
         if self._printer_backend is None or self._mqtt_client is None:
             return False
 
-        telemetry_ready = False
         moonraker_ready = False
-        self._telemetry_ready = False
-        self._commands_ready = False
 
         try:
             await self._printer_backend.fetch_state({})
@@ -1143,6 +1141,9 @@ class MoonrakerOwlApp:
             await self._health.update("moonraker", True, None)
 
         telemetry = self._telemetry_publisher
+        # A failed restore may be retried by the startup loop or the monitor.
+        # Both must keep the same publisher and its unacknowledged events.
+        preserve_print_state = preserve_print_state or telemetry is not None
         if telemetry is None:
             # Use backend factory if available, otherwise fallback to direct creation
             telemetry = self._printer_backend.create_telemetry_publisher(
@@ -1192,19 +1193,17 @@ class MoonrakerOwlApp:
                 LOGGER.info("ThumbnailUploader initialized (Agent-Initiated upload)")
 
         try:
-            await telemetry.start(preserve_print_state=preserve_print_state)
+            if not self._telemetry_ready:
+                await telemetry.start(preserve_print_state=preserve_print_state)
         except TelemetryConfigurationError as exc:
             await self._health.update("telemetry", False, str(exc))
             LOGGER.error("Telemetry disabled: %s", exc)
-            self._telemetry_publisher = None
             return False
         except Exception:
             await self._health.update("telemetry", False, "initialisation failure")
             LOGGER.exception("Failed to start telemetry publisher")
-            self._telemetry_publisher = None
             raise
         else:
-            telemetry_ready = True
             self._telemetry_ready = True
             LOGGER.info("Telemetry publisher started")
             await self._health.update("telemetry", True, None)
@@ -1228,50 +1227,23 @@ class MoonrakerOwlApp:
             )
             self._command_processor = processor
 
-        if processor is not None:
+        if processor is not None and not self._commands_ready:
             try:
                 await processor.start()
-            except CommandConfigurationError as exc:
-                LOGGER.warning("Command processor disabled: %s", exc)
-                await self._health.update(
-                    "commands",
-                    False,
-                    self._command_health_detail(str(exc)),
-                )
-                self._command_processor = None
-                processor = None
             except Exception as exc:
                 LOGGER.exception("Failed to start command processor")
-                await self._health.update(
-                    "commands",
-                    False,
-                    self._command_health_detail(str(exc)),
-                )
-                self._command_processor = None
-                processor = None
-            else:
-                self._commands_ready = True
-                await self._health.update(
-                    "commands",
-                    True,
-                    self._command_health_detail(),
-                )
-                # Wire up print state callback for state-based command completion
-                if self._telemetry_publisher is not None:
-                    self._telemetry_publisher.set_print_state_callback(
-                        processor.on_print_state_changed
-                    )
-        else:
-            await self._health.update(
-                "commands",
-                False,
-                self._command_health_detail("telemetry unavailable"),
-            )
+                await processor.stop()
+                await self._health.update("commands", False, self._command_health_detail(str(exc)))
+                return False
 
-        if telemetry_ready and moonraker_ready:
+            telemetry.set_print_state_callback(processor.on_print_state_changed)
+            self._commands_ready = True
+            await self._health.update("commands", True, self._command_health_detail())
+
+        if moonraker_ready and self._commands_ready:
             self._moonraker_breaker_tripped = False
-
-        return telemetry_ready and moonraker_ready
+            return True
+        return False
 
     async def _stop_health_server(self) -> None:
         if self._health_server is None:
@@ -1495,20 +1467,10 @@ class MoonrakerOwlApp:
             )
             return
 
-        # Determine if we should preserve print state based on reconnect reason
-        # Token renewal is a planned reconnection - preserve state to avoid
-        # spurious print:started events while a print is still in progress
-        preserve_print_state = reason == ReconnectReason.TOKEN_RENEWED
-        if preserve_print_state:
-            LOGGER.debug(
-                "Preserving print state across reconnection (reason=%s)",
-                reason.value if reason else "unknown",
-            )
-
+        # The same publisher owns the active job and unsent events across
+        # both planned rotations and unexpected broker outages.
         try:
-            runtime_ready = await self._restart_components(
-                preserve_print_state=preserve_print_state
-            )
+            runtime_ready = await self._restart_components(preserve_print_state=True)
         except Exception as exc:
             if self._is_connection_restore_stale(recovery_epoch):
                 LOGGER.info(
@@ -1800,6 +1762,22 @@ class MoonrakerOwlApp:
                 pass
 
         ccm.schedule_fetch(jitter_seconds=jitter)
+
+    async def _prepare_config_update(self, candidate: OwlConfig) -> None:
+        if candidate.camera == self._config.camera:
+            return
+        if self._runtime_start_lock is None:
+            self._runtime_start_lock = asyncio.Lock()
+        async with self._runtime_start_lock:
+            processor = self._command_processor
+            backend = self._printer_backend
+            if processor is None or backend is None:
+                return  # Initial startup builds resources from the new config.
+            self._invalidate_camera_discovery_cache()
+            camera, preprocessor = await backend.create_camera_resources(candidate)
+            if camera is None and candidate.camera.snapshot_url:
+                raise ValueError("Camera discovery failed during configuration update")
+            await processor.replace_camera(camera, preprocessor)
 
     async def _on_cloud_config_changed(self, config: OwlConfig) -> None:
         """Callback fired when cloud config was updated.

@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import (
@@ -39,7 +40,6 @@ from paho.mqtt.properties import Properties
 from .. import constants
 from ..adapters import MQTTConnectionError
 from ..config import OwlConfig
-from ..core import deep_merge
 from ..identifiers import uuid7
 from ..serialization import json_default
 from ..tracing import create_traceparent
@@ -101,11 +101,23 @@ class _PendingChannel:
         self.forced = self.forced or forced
         self.respect_cadence = self.respect_cadence or respect_cadence
 
-    def clone(self) -> "_PendingChannel":
-        return _PendingChannel(
-            forced=self.forced,
-            respect_cadence=self.respect_cadence,
-        )
+
+def _is_lifecycle(payload: Dict[str, Any]) -> bool:
+    method = payload.get("method")
+    if isinstance(method, str) and method.startswith(("notify_klippy_", "notify_mcu_", "notify_print_stats_")):
+        return True
+    if method in ("notify_history_changed", "notify_timelapse_event"):
+        return True
+    result, params = payload.get("result"), payload.get("params")
+    sections = [result.get("status") if isinstance(result, dict) else None]
+    if isinstance(params, list):
+        sections.extend(params)
+    return any(
+        isinstance(section, dict)
+        and any(isinstance(section.get(key), dict) and "state" in section[key]
+                for key in ("print_stats", "webhooks", "printer"))
+        for section in sections
+    )
 
 
 class MQTTClientLike(Protocol):
@@ -189,7 +201,7 @@ class TelemetryPublisher:
         self._source.set_subscription_objects(self._subscription_objects)
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(queue_size, 1))
+        self._queue: deque[Dict[str, Any]] = deque(maxlen=max(queue_size, 1))
         self._event = asyncio.Event()
         self._stop_event = asyncio.Event()
 
@@ -211,7 +223,8 @@ class TelemetryPublisher:
         self._queue_drop_warn_interval: float = 30.0
         self._worker: Optional[asyncio.Task[None]] = None
         self._callback_registered = False
-        self._pending_payload: Optional[Dict[str, Any]] = None
+        self._pending_events: Optional[ChannelPayload] = None
+        self._events_enriched = False
         self._pending_timer_handle: Optional[asyncio.TimerHandle] = None
         self._pending_channels: Dict[str, _PendingChannel] = {}
         self._force_full_channels_after_reset: Set[str] = set()
@@ -299,9 +312,7 @@ class TelemetryPublisher:
     def set_timelapse_uploader(self, uploader: Any) -> None:
         """Set the TimelapseUploader for Agent-Initiated HTTP upload.
 
-        When set, the orchestrator's timelapse-ready callback will invoke
-        the uploader's schedule_upload() method instead of only emitting
-        the TIMELAPSE_READY MQTT event.
+        The orchestrator invokes schedule_upload() when a video is ready.
 
         Args:
             uploader: TimelapseUploader instance (or None to disable).
@@ -316,8 +327,7 @@ class TelemetryPublisher:
         """Callback invoked by orchestrator when timelapse is ready.
 
         Routes the timelapse event data to the TimelapseUploader for
-        Agent-Initiated HTTP upload. The TIMELAPSE_READY MQTT event is
-        still emitted separately for cloud visibility.
+        Agent-Initiated HTTP upload.
         """
         uploader = self._timelapse_uploader
         if uploader is None:
@@ -527,75 +537,24 @@ class TelemetryPublisher:
         await self._enqueue(snapshot)
 
     async def _handle_moonraker_update(self, payload: Dict[str, Any]) -> None:
+        # One queue entry gives state detection both the job identity and the
+        # final statistics. Dispatcher cancellation must preserve the raw event.
+        if self._stop_event.is_set():
+            return
+        observation = payload
         try:
-            # Query-on-notification for print_stats (ADR-0003 pattern).
-            # Moonraker's notify_status_update does NOT reliably push state changes.
-            # Testing confirmed that Moonraker sometimes omits state=printing entirely,
-            # jumping directly from standby to error. The notify_history_changed event
-            # (action:added) is the only reliable indicator of print start.
-            await self._query_print_stats_on_job_start(payload)
-
-            # Query print_stats on klippy ready to get actual state after recovery.
-            # The state_store does NOT reset print_stats to standby (to avoid spurious
-            # printStarted events), so we must query to refresh the actual state.
-            await self._query_print_stats_on_klippy_ready(payload)
-        finally:
-            # Enqueue the raw notification LAST on the normal path: the queried
-            # snapshot then reaches the worker first, so terminal events carry
-            # the final print_duration/filament_used (the terminal event is
-            # emitted exactly once — a snapshot merged afterwards can never
-            # correct it). The finally guarantees the enqueue even when this
-            # callback is cancelled mid-query (dispatcher timeout on a slow
-            # Moonraker, most likely at print completion): the job_status
-            # terminal signal — the most reliable end-of-print source — is
-            # never lost, at the acceptable cost of slightly stale stats on
-            # that rare path.
-            await self._enqueue(payload)
-
-    async def _query_print_stats_on_job_start(self, payload: Dict[str, Any]) -> None:
-        """Query print_stats on history events (job start/finish).
-
-        Moonraker optimizes WebSocket notifications by omitting unchanged fields.
-        When job lifecycle changes occur via notify_history_changed, the
-        print_stats.state may not be pushed via notify_status_update.
-
-        This implements the ADR-0003 query-on-notification pattern for print_stats.
-        Following Mainsail's pattern, we query print_stats to get the authoritative
-        state rather than inferring it from history_event status.
-
-        Queried on both:
-        - action:added - new print started, ensures we get 'printing' state
-        - action:finished - print ended, ensures we get terminal state
-        """
-        method = payload.get("method")
-        if method != "notify_history_changed":
-            return
-
-        params = payload.get("params")
-        if not isinstance(params, list) or not params:
-            return
-
-        entry = params[0] if isinstance(params[0], dict) else {}
-        action = entry.get("action")
-
-        # Query on job start (action:added) and job finish (action:finished)
-        # This ensures print_stats.state is always fresh after lifecycle events
-        if action not in ("added", "finished"):
-            return
-
-        LOGGER.debug("History event (action:%s), querying print_stats for full state", action)
-
-        try:
-            # Query print_stats to get complete state including 'state' field
-            snapshot = await self._source.fetch_printer_state(
-                {"print_stats": None}  # None = all fields
-            )
-            # Enqueue the queried state to update store with correct print_stats.state
-            await self._enqueue(snapshot)
-        except asyncio.CancelledError:
-            raise
+            if payload.get("method") == "notify_history_changed":
+                params = payload.get("params")
+                if (isinstance(params, list) and params and isinstance(params[0], dict)
+                        and params[0].get("action") in ("added", "finished")):
+                    snapshot = await self._source.fetch_printer_state({"print_stats": None})
+                    observation = {**snapshot, **payload}
+            else:
+                await self._query_print_stats_on_klippy_ready(payload)
         except (OSError, asyncio.TimeoutError) as exc:
             LOGGER.debug("Failed to query print_stats on history event: %s", exc)
+        finally:
+            await self._enqueue(observation)
 
     async def _query_print_stats_on_klippy_ready(self, payload: Dict[str, Any]) -> None:
         """Query print_stats when klippy becomes ready to get actual state.
@@ -652,39 +611,38 @@ class TelemetryPublisher:
             LOGGER.debug("Failed to query print_stats on klippy ready: %s", exc)
 
     async def _enqueue(self, payload: Dict[str, Any]) -> None:
-        if self._stop_event.is_set():
+        # A history query that began before stop() can finish during teardown.
+        # Keep that observation for the next preserved start.
+        if self._stop_event.is_set() and payload.get("method") != "notify_history_changed":
             return
 
         # NOTE: Moonraker callbacks execute on the asyncio event loop thread; stateful
         # collaborators rely on this single-threaded access. Revisit if we add
         # background workers that mutate shared state.
-        if self._queue.full():
-            try:
-                self._queue.get_nowait()
-                self._queue_dropped_total += 1
-                self._queue_dropped_since_warn += 1
-                self._warn_queue_drops()
-            except asyncio.QueueEmpty:
-                pass
-
-        await self._queue.put(payload)
+        if len(self._queue) == self._queue.maxlen:
+            self._queue_dropped_total += 1
+            self._queue_dropped_since_warn += 1
+            self._warn_queue_drops()
+            for index, queued in enumerate(self._queue):
+                if not _is_lifecycle(queued):
+                    del self._queue[index]
+                    break
+            else:
+                if not _is_lifecycle(payload):
+                    return
+                # Every slot contains a lifecycle observation. The deque
+                # evicts the oldest entry to remain bounded.
+        self._queue.append(payload)
         self._event.set()
 
     def _warn_queue_drops(self) -> None:
-        """Emit a rate-limited WARNING when the intake queue is shedding load.
-
-        Dropping the oldest raw snapshot is safe (``_gather_payloads`` merges
-        latest-wins), but a sustained drop rate signals the worker cannot keep
-        up, so surface it instead of hiding it behind a debug log.
-        """
-
         now = time.monotonic()
         if now - self._last_queue_drop_warn < self._queue_drop_warn_interval:
             return
         LOGGER.warning(
             "Telemetry intake queue saturated (maxsize=%d): dropped %d snapshot(s) "
             "in last %.0fs, %d total since start",
-            self._queue.maxsize,
+            self._queue.maxlen,
             self._queue_dropped_since_warn,
             self._queue_drop_warn_interval,
             self._queue_dropped_total,
@@ -696,8 +654,8 @@ class TelemetryPublisher:
         """Return intake-queue counters for health reporting."""
 
         return {
-            "depth": self._queue.qsize(),
-            "maxsize": self._queue.maxsize,
+            "depth": len(self._queue),
+            "maxsize": self._queue.maxlen,
             "dropped_total": self._queue_dropped_total,
         }
 
@@ -741,50 +699,21 @@ class TelemetryPublisher:
         When we detect render:running, we start polling the timelapse file list
         to detect when a new .mp4 file appears.
         """
-        baseline_captured = False
-
         while not self._stop_event.is_set():
             try:
-                # Check if polling is requested
-                if not self._orchestrator.should_poll_timelapse():
-                    baseline_captured = False
-                    await asyncio.sleep(self._timelapse_poll_interval)
-                    continue
-
-                # First poll: capture baseline of existing files
-                if not baseline_captured:
-                    try:
-                        files = await self._source.list_timelapse_files()
-                        known_files = {f.get("path", "") for f in files if f.get("path")}
-                        self._orchestrator.set_known_timelapse_files(known_files)
-                        baseline_captured = True
-                        LOGGER.debug(
-                            "Timelapse polling baseline: %d files",
-                            len(known_files),
-                        )
-                    except (OSError, asyncio.TimeoutError) as exc:
-                        LOGGER.debug("Failed to get timelapse baseline: %s", exc)
-                        await asyncio.sleep(self._timelapse_poll_interval)
-                        continue
-
-                # Subsequent polls: check for new files
-                try:
+                if self._orchestrator.should_poll_timelapse():
+                    generation = self._orchestrator.timelapse_poll_generation
                     files = await self._source.list_timelapse_files()
-                    current_files = {f.get("path", "") for f in files if f.get("path")}
-
-                    new_video = self._orchestrator.check_new_timelapse_file(current_files)
-                    if new_video:
-                        # Emit the TIMELAPSE_READY event
-                        self._orchestrator.emit_timelapse_from_polling(new_video)
-                        # Signal event processing
-                        self._event.set()
-                        baseline_captured = False  # Reset for next timelapse
-
-                except (OSError, asyncio.TimeoutError) as exc:
-                    LOGGER.debug("Timelapse poll failed: %s", exc)
-
+                    if (generation == self._orchestrator.timelapse_poll_generation
+                            and self._orchestrator.should_poll_timelapse()):
+                        paths = {f["path"] for f in files if f.get("path")}
+                        new_video = self._orchestrator.check_new_timelapse_file(paths)
+                        if new_video:
+                            self._orchestrator.emit_timelapse_from_polling(new_video)
                 await asyncio.sleep(self._timelapse_poll_interval)
-
+            except (OSError, asyncio.TimeoutError) as exc:
+                LOGGER.debug("Timelapse poll failed: %s", exc)
+                await asyncio.sleep(self._timelapse_poll_interval)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -792,151 +721,57 @@ class TelemetryPublisher:
                 await asyncio.sleep(self._timelapse_poll_interval)
 
     async def _run(self) -> None:
-        loop = self._loop or asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
         last_sent = 0.0
-
-        pending: Optional[Dict[str, Any]] = None
-        pending_overrides: Dict[str, _PendingChannel] = {}
-
         while not self._stop_event.is_set():
-            if pending is None:
-                if self._pending_payload is not None:
-                    pending = copy.deepcopy(self._pending_payload)
-                    pending_overrides = {
-                        channel: entry.clone()
-                        for channel, entry in self._pending_channels.items()
-                    }
-                    self._pending_payload = None
-                    self._pending_channels.clear()
-                    self._cancel_pending_timer()
-                else:
-                    # Check if any channel needs a heartbeat
-                    heartbeat_channels = self._cadence_controller.get_channels_needing_heartbeat()
-                    if heartbeat_channels and self._last_payload_snapshot is not None:
-                        # Use the last known payload for heartbeat
-                        pending = copy.deepcopy(self._last_payload_snapshot)
-                        pending_overrides = {
-                            channel: _PendingChannel(forced=True)
-                            for channel in heartbeat_channels
-                        }
-                    else:
-                        # Wait for events or heartbeat timeout
-                        heartbeat_delay = self._cadence_controller.get_next_heartbeat_delay()
-                        try:
-                            if heartbeat_delay is not None and heartbeat_delay > 0:
-                                await asyncio.wait_for(
-                                    self._event.wait(),
-                                    timeout=heartbeat_delay
-                                )
-                            else:
-                                await self._event.wait()
-                        except asyncio.TimeoutError:
-                            # Heartbeat timeout - check again at top of loop
-                            continue
-                        self._event.clear()
-                        pending = self._gather_payloads()
-                        pending_overrides = {}
-                        if pending is None:
-                            continue
-            else:
-                # Check if heartbeat is due while we have pending data
-                heartbeat_channels = self._cadence_controller.get_channels_needing_heartbeat()
-                if heartbeat_channels:
-                    for channel in heartbeat_channels:
-                        if channel not in pending_overrides:
-                            pending_overrides[channel] = _PendingChannel(forced=True)
-                        else:
-                            pending_overrides[channel].forced = True
-
-            while not self._stop_event.is_set():
-                now = loop.time()
-                elapsed = now - last_sent
-                if last_sent == 0.0 or elapsed >= self._min_interval:
-                    break
-
-                remaining = self._min_interval - elapsed
-                try:
-                    await asyncio.wait_for(self._event.wait(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    break
-
-                self._event.clear()
-                pending = self._gather_payloads(pending)
-                if pending is None:
-                    pending_overrides = {}
-                    break
-
-            if pending is None:
-                continue
-
-            pending = self._gather_payloads(pending)
-            if pending is None:
-                pending_overrides = {}
-                continue
-
-            try:
-                await self._process_payload(
-                    pending,
-                    overrides=pending_overrides,
-                )
-            except Exception:  # pragma: no cover - defensive logging
-                LOGGER.exception("Telemetry pipeline failed")
-
-            last_sent = loop.time()
-            pending = self._gather_payloads()
-            pending_overrides = {}
-
-    def _gather_payloads(
-        self, base: Optional[Dict[str, Any]] = None
-    ) -> Optional[Dict[str, Any]]:
-        merged: Optional[Dict[str, Any]] = copy.deepcopy(base) if base else None
-
-        while True:
-            try:
-                payload = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-
-            if merged is None:
-                merged = copy.deepcopy(payload)
-            else:
-                _merge_payload_dicts(merged, payload)
-
-        return merged
-
-    async def _process_payload(
-        self,
-        payload: Dict[str, Any],
-        *,
-        overrides: Optional[Dict[str, _PendingChannel]] = None,
-    ) -> None:
-        self._maybe_expire_watch_window()
-
-        self._orchestrator.ingest(payload)
-        listener_snapshot = copy.deepcopy(payload)
-        aggregated_status = self._orchestrator.store.as_dict()
-        if aggregated_status:
-            listener_snapshot.setdefault("result", {})["status"] = copy.deepcopy(
-                aggregated_status
+            delay = (
+                self._cadence_controller.get_next_heartbeat_delay()
+                if self._bootstrapped else None
             )
-        self._notify_status_listeners(listener_snapshot)
+            try:
+                await asyncio.wait_for(self._event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            remaining = self._min_interval - (loop.time() - last_sent)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            if self._stop_event.is_set():
+                return
+            self._event.clear()
+            self._cancel_pending_timer()
+            overrides, self._pending_channels = self._pending_channels, {}
+            if self._bootstrapped:
+                for channel in self._cadence_controller.get_channels_needing_heartbeat():
+                    overrides[channel] = _PendingChannel(forced=True)
+            try:
+                await self._process_batch(overrides)
+            except Exception:
+                LOGGER.exception("Telemetry pipeline failed")
+            last_sent = loop.time()
+            if self._queue:
+                self._event.set()
+            if self._pending_events or self._orchestrator.events.pending_count:
+                self._schedule_cadence_check(0.5)
 
-        self._handle_klippy_state(payload, aggregated_status)
+    async def _process_batch(self, overrides: Dict[str, _PendingChannel]) -> None:
+        self._maybe_expire_watch_window()
+        # JSON-RPC params are ordered deltas. Detect each transition, then
+        # build one set of outgoing snapshots from the resulting store.
+        latest = None
+        while self._queue:
+            latest = self._queue.popleft()
+            self._orchestrator.ingest(latest)
+            self._handle_klippy_state(latest, self._orchestrator.store.as_dict())
 
-        has_status = bool(aggregated_status)
-        if not self._bootstrapped:
-            if has_status:
+        if latest is not None:
+            status = self._orchestrator.store.as_dict()
+            listener_snapshot = copy.deepcopy(latest)
+            if status:
                 self._bootstrapped = True
-                LOGGER.info(
-                    "Telemetry pipeline bootstrapped after receiving initial Moonraker status"
-                )
+                listener_snapshot["result"] = {"status": copy.deepcopy(status)}
+                self._last_payload_snapshot = {"result": {"status": status}}
+            self._notify_status_listeners(listener_snapshot)
 
-        if self._bootstrapped and has_status:
-            self._last_payload_snapshot = copy.deepcopy(payload)
-        elif not self._bootstrapped:
-            self._last_payload_snapshot = None
-
-        overrides = overrides or {}
         forced_channels_set = {
             channel
             for channel, entry in overrides.items()
@@ -944,14 +779,22 @@ class TelemetryPublisher:
         }
         forced_channels_set.update(self._force_full_channels_after_reset)
 
-        frames = self._orchestrator.build_payloads(forced_channels=forced_channels_set)
+        frames = self._orchestrator.build_payloads(
+            forced_channels=forced_channels_set,
+            include_events=self._pending_events is None,
+        )
+        if self._pending_events is None:
+            self._pending_events = frames.get("events")
+            self._events_enriched = False
+        else:
+            frames["events"] = self._pending_events
         if not frames:
             return
 
         include_raw = bool(self._config.telemetry.include_raw_payload)
         raw_json: Optional[str] = None
         if include_raw:
-            raw_json = json.dumps(payload, default=json_default)
+            raw_json = json.dumps(latest or self._last_payload_snapshot, default=json_default)
 
         deferred = False
         min_delay: Optional[float] = None
@@ -973,8 +816,12 @@ class TelemetryPublisher:
             # Events channel bypasses cadence controller entirely.
             # It is purely event-driven with rate limiting handled by EventCollector.
             if channel == "events":
-                # Enrich printStarted events with hasThumbnail before publishing
-                await self._enrich_print_events(frame.payload)
+                if not self._events_enriched:
+                    try:
+                        await self._enrich_print_events(frame.payload)
+                    except Exception:
+                        LOGGER.exception("Optional print metadata unavailable")
+                    self._events_enriched = True
             else:
                 # Status and sensors channels use cadence controller
                 override = overrides.get(channel)
@@ -1041,11 +888,12 @@ class TelemetryPublisher:
                                 self._refresh_channel_schedules()
 
             # Agent never uses retained messages - Nexus snapshot provides authority
-            self._publish(channel, topic, envelope, retain=False)
+            accepted = self._publish(channel, topic, envelope, retain=False)
+            if channel == "events" and accepted:
+                self._pending_events = None
             self._force_full_channels_after_reset.discard(channel)
 
         if deferred:
-            self._store_pending_payload(payload)
             if min_delay is not None:
                 self._schedule_cadence_check(min_delay)
 
@@ -1095,8 +943,10 @@ class TelemetryPublisher:
             # This is more reliable than waiting for notify_history_changed
             # because print state change may be detected before the WebSocket
             # notification arrives. Follows Obico's pattern.
-            if not data.get("moonrakerJobId"):
-                await self._fetch_and_set_moonraker_job_id(data)
+            session_id = event.get("sessionId")
+            if (session_id and not data.get("moonrakerJobId")
+                    and session_id == self._orchestrator.active_session_id):
+                await self._fetch_and_set_moonraker_job_id(session_id, data)
 
             # Fetch metadata with timeout to get thumbnail paths and file byte ranges
             timeout_seconds = self._thumbnail_fetch_timeout_ms / 1000.0
@@ -1196,45 +1046,25 @@ class TelemetryPublisher:
                     exc,
                 )
 
-        # Also handle print completion events to fetch timing for timelapse correlation
         for event in events:
-            if not isinstance(event, dict):
-                continue
-
-            event_name = event.get("eventName")
-            # Handle completed, cancelled, and failed events
-            if event_name not in ("print:completed", "print:cancelled", "print:failed"):
-                continue
-
-            # Fetch job timing from history API for timelapse correlation
-            await self._fetch_and_set_job_timing_for_timelapse()
+            if isinstance(event, dict) and event.get("eventName") == "print:completed":
+                await self._fetch_and_set_job_timing_for_timelapse(event.get("sessionId"))
 
     async def _fetch_and_set_moonraker_job_id(
-        self, event_data: Dict[str, Any]
+        self, session_id: str, event_data: Dict[str, Any]
     ) -> None:
-        """Fetch moonrakerJobId from History API and add it to event data.
-
-        This method queries Moonraker's history API to get the most recent job,
-        which should be the currently starting print. This is more reliable than
-        waiting for notify_history_changed because:
-
-        1. print_stats.state changes (triggering PRINT_STARTED) may arrive before
-           notify_history_changed WebSocket notification
-        2. The history API provides immediate access to job_id
-
-        This follows Obico's pattern in moonraker_obico/moonraker_conn.py:
-        find_most_recent_job() which queries /server/history/list?order=desc&limit=1
-
-        Args:
-            event_data: The event data dict to mutate with moonrakerJobId
-        """
+        """Enrich only a matching, still-active run when history beats the websocket."""
         timeout_seconds = self._thumbnail_fetch_timeout_ms / 1000.0
         try:
             job = await asyncio.wait_for(
                 self._source.fetch_most_recent_job(),
                 timeout=timeout_seconds,
             )
-            if job and job.get("job_id"):
+            if (job and job.get("job_id")
+                    and job.get("filename") == event_data.get("filename")
+                    and job.get("status") in {"in_progress", "printing", "paused"}
+                    and not job.get("end_time")
+                    and self._orchestrator.session_tracker.bind_job_id(session_id, job["job_id"])):
                 job_id = job["job_id"]
                 event_data["moonrakerJobId"] = job_id
                 LOGGER.info(
@@ -1242,9 +1072,6 @@ class TelemetryPublisher:
                     job_id,
                     event_data.get("filename"),
                 )
-                
-                # Also update the orchestrator's tracking for timelapse correlation
-                self._orchestrator._last_moonraker_job_id = job_id
             else:
                 LOGGER.debug(
                     "No job found in history for printStarted event (filename=%s)",
@@ -1261,43 +1088,14 @@ class TelemetryPublisher:
                 exc,
             )
 
-    async def _fetch_and_set_job_timing_for_timelapse(self) -> None:
-        """Fetch job timing from History API for timelapse correlation.
-
-        When a print completes (completed, cancelled, or failed), this method
-        fetches the job's start_time and end_time from Moonraker's history API.
-        These timestamps are stored in the orchestrator and included in the
-        timelapse:ready event for time-window based job matching on the cloud side.
-
-        This is critical for the timelapse upload refactor (ADR proposal):
-        - The timelapse:ready event includes printStartTime and printEndTime
-        - Cloud uses these for time-window matching when printJobId is unavailable
-        - Moonraker's history API provides exact timestamps for reliable correlation
-        """
+    async def _fetch_and_set_job_timing_for_timelapse(self, session_id: Optional[str]) -> None:
         timeout_seconds = self._thumbnail_fetch_timeout_ms / 1000.0
         try:
             job = await asyncio.wait_for(
-                self._source.fetch_most_recent_job(),
-                timeout=timeout_seconds,
+                self._source.fetch_most_recent_job(), timeout=timeout_seconds,
             )
             if job:
-                start_time = job.get("start_time")  # Unix timestamp
-                end_time = job.get("end_time")  # Unix timestamp
-                
-                # Set timing in orchestrator for timelapse event enrichment
-                self._orchestrator.set_completed_job_timing(start_time, end_time)
-                
-                LOGGER.info(
-                    "Fetched job timing for timelapse: start_time=%.2f, end_time=%.2f, "
-                    "filename=%s",
-                    start_time or 0,
-                    end_time or 0,
-                    job.get("filename"),
-                )
-            else:
-                LOGGER.debug(
-                    "No job found in history for print completion timing"
-                )
+                self._orchestrator.set_completed_job_timing(session_id, job)
         except asyncio.TimeoutError:
             LOGGER.debug(
                 "Timeout fetching job timing from history (timeout=%.1fs)",
@@ -1390,14 +1188,8 @@ class TelemetryPublisher:
         for channel in ("sensors", "status"):
             self._cadence_controller.reset_channel(channel)
 
-        # Re-queue the last known payload so the run-loop publishes
-        # immediately instead of waiting for the next poll cycle (~30 s).
+        # Wake the worker to republish from the store without replaying a notification.
         if self._last_payload_snapshot is not None:
-            snapshot = copy.deepcopy(self._last_payload_snapshot)
-            if self._pending_payload is None:
-                self._pending_payload = snapshot
-            else:
-                _merge_payload_dicts(self._pending_payload, snapshot)
             for ch in ("sensors", "status"):
                 entry = self._pending_channels.get(ch)
                 if entry is None:
@@ -1711,7 +1503,7 @@ class TelemetryPublisher:
         document: Dict[str, Any],
         *,
         retain: bool = False,
-    ) -> None:
+    ) -> bool:
         payload_bytes = json.dumps(document, default=json_default).encode("utf-8")
         properties = Properties(PacketTypes.PUBLISH)
 
@@ -1745,6 +1537,7 @@ class TelemetryPublisher:
                 buffer_on_failure=True,
                 coalesce=(channel != "events"),
             )
+            return True
         except MQTTConnectionError as exc:
             LOGGER.warning("Telemetry publish failed: %s", exc)
         except Exception:  # pragma: no cover - defensive logging
@@ -1752,11 +1545,7 @@ class TelemetryPublisher:
                 "Unexpected error publishing telemetry for channel %s", channel
             )
 
-    def _store_pending_payload(self, payload: Dict[str, Any]) -> None:
-        if self._pending_payload is None:
-            self._pending_payload = copy.deepcopy(payload)
-        else:
-            _merge_payload_dicts(self._pending_payload, payload)
+        return False
 
     def _schedule_cadence_check(self, delay: float) -> None:
         if self._loop is None:
@@ -1790,8 +1579,6 @@ class TelemetryPublisher:
             preserve_print_state: If True, preserve the StateStore's state
                 to avoid spurious print:started events during token renewal.
         """
-        previous_snapshot = copy.deepcopy(self._last_payload_snapshot)
-        
         # Export state store snapshot before reset if we need to preserve it
         store_snapshot = None
         if preserve_print_state:
@@ -1816,34 +1603,20 @@ class TelemetryPublisher:
         self._bootstrapped = False
         self._cadence_controller.reset_all()
         self._refresh_channel_schedules()
-        self._pending_payload = None
         self._pending_channels.clear()
-        self._last_payload_snapshot = None
         self._last_status_status = "Idle"
         self._status_error_snapshot_active = False
         self._last_printer_state = None
-        # Removed: Agent no longer sets retained flag on reset
-        if self._queue is not None:
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+        if not preserve_print_state:
+            self._queue.clear()
+            self._pending_events = None
+            self._last_payload_snapshot = None
         self._reapply_rate_request()
         self._force_full_channels_after_reset.clear()
         self._force_full_channels_after_reset.update({"status", "sensors"})
 
-        if previous_snapshot is not None:
-            self._pending_payload = copy.deepcopy(previous_snapshot)
-            self._pending_channels["status"] = _PendingChannel(
-                forced=True,
-                respect_cadence=False,
-            )
-            self._pending_channels["sensors"] = _PendingChannel(
-                forced=True,
-                respect_cadence=False,
-            )
-            self._last_payload_snapshot = copy.deepcopy(previous_snapshot)
+        if preserve_print_state:
+            self._bootstrapped = bool(self._orchestrator.store.as_dict())
             self._event.set()
         self._klippy_ready_applied = False
 
@@ -2300,11 +2073,4 @@ def _normalise_field(field: str) -> str:
     if len(field) >= 2 and field[0] == field[-1] and field[0] in {'"', "'"}:
         field = field[1:-1].strip()
     return field
-
-
-def _merge_payload_dicts(target: Dict[str, Any], updates: Dict[str, Any]) -> None:
-    """Merge payload dictionaries using shared deep_merge utility."""
-
-    deep_merge(target, updates)
-
 

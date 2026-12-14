@@ -301,7 +301,8 @@ class MQTTClient:
         instead of raising, so it can be replayed once the broker reconnects.
         ``coalesce`` keeps only the latest message per topic (status/sensors/
         objects); otherwise messages are appended to the best-effort event
-        buffer that drops the oldest entry on overflow.
+        buffer that drops the oldest entry on overflow. If buffering is disabled,
+        a failed handoff raises MQTTConnectionError so the publisher can retry.
         """
 
         coalesce_key = topic if coalesce else None
@@ -334,7 +335,7 @@ class MQTTClient:
 
         if self._offline_buffer_size == 0:
             self._offline_dropped_total += 1
-            return
+            raise MQTTConnectionError("Publish rejected: offline buffer disabled")
 
         if message.coalesce_key is not None:
             existed = message.coalesce_key in self._offline_coalesced

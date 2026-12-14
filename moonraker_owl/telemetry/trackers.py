@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Mapping, Optional
 
+from ..identifiers import uuid7
 from .state_store import MoonrakerStateStore, SectionSnapshot
 
 LOGGER = logging.getLogger(__name__)
@@ -70,6 +70,9 @@ class PrintSessionTracker:
 
     def __init__(self) -> None:
         self._current_session_id: Optional[str] = None
+        self._active_job_id: Optional[str] = None
+        self._retired_job_id: Optional[str] = None
+        self._finished_in_history = False
         # File metadata for accurate progress calculation (Mainsail file-relative method)
         self._gcode_start_byte: Optional[int] = None
         self._gcode_end_byte: Optional[int] = None
@@ -77,6 +80,14 @@ class PrintSessionTracker:
         # Slicer metadata for Mainsail-compatible ETA calculation
         self._filament_total: Optional[float] = None  # mm
         self._slicer_estimated_time: Optional[int] = None  # seconds
+
+    def bind_job_id(self, session_id: str, job_id: str) -> bool:
+        """Associate an asynchronous history lookup with the run that requested it."""
+        if (session_id != self._current_session_id or job_id == self._retired_job_id
+                or self._active_job_id not in (None, job_id)):
+            return False
+        self._active_job_id = job_id
+        return True
 
     def set_file_metadata(
         self,
@@ -134,34 +145,62 @@ class PrintSessionTracker:
         timelapse_macro = _coerce_section(store.get("gcode_macro TIMELAPSE_TAKE_FRAME"))
         history_event = _coerce_section(store.get("history_event"))
 
-        history_id = _extract_history_id(print_stats) or _extract_history_id(
-            history_event
-        )
+        raw_state = _normalise_state(print_stats.get("state"))
+        idle_state = _normalise_state(idle_timeout.get("state"))
+        has_active_job = raw_state in {"printing", "paused"}
+        history_job = _extract_job_id(history_event)
+        # Two history notifications can be the only evidence of a transition
+        # between prints if print_stats stays at "printing" throughout.
+        if (self._finished_in_history and history_event.get("action") == "added"
+                and history_job and history_job != self._active_job_id):
+            self._retired_job_id = self._active_job_id
+            self._active_job_id = None
+            self._current_session_id = None
+            self._finished_in_history = False
+        starting = has_active_job and self._current_session_id is None
+        # The store retains the previous history record until action:added.
+        # A reprint can have exactly the same filename as that record.
+        if (starting and history_event.get("action") == "finished") or (
+            history_job and history_job == self._retired_job_id and has_active_job
+        ):
+            history_event = {}
+        if (self._active_job_id and history_job and history_job != self._active_job_id
+                and history_event.get("action") == "finished"):
+            history_event = {}
+
         filename = (
             _extract_filename(print_stats)
             or _extract_filename(virtual_sdcard)
             or _extract_filename(history_event)
         )
-        job_id = _extract_job_id(print_stats) or _extract_job_id(history_event)
-
-        raw_state = _normalise_state(print_stats.get("state"))
-        idle_state = _normalise_state(idle_timeout.get("state"))
+        stats_job = _extract_job_id(print_stats)
+        if has_active_job and stats_job == self._retired_job_id:
+            stats_job = None
+        job_id = stats_job or _extract_job_id(history_event)
         job_status = _normalise_state(_extract_job_status(history_event))
-        history_action = history_event.get("action") if history_event else None
+        history_action = history_event.get("action")
         timelapse_paused = bool(_as_bool(timelapse_macro.get("is_paused")))
 
-        # Determine active job first - this affects session_id lifecycle
-        has_active_job = self._has_active_job(
-            raw_state=raw_state,
-            job_status=job_status,
-        )
-
-        session_id = self._resolve_session_id(
-            history_id=history_id,
-            filename=filename,
-            job_id=job_id,
-            has_active_job=has_active_job,
-        )
+        if starting:
+            history_id = _extract_history_id(print_stats) or _extract_history_id(history_event)
+            if history_id:
+                self._current_session_id = f"history-{history_id}"
+            elif job_id:
+                self._current_session_id = f"job-{job_id}"
+            else:
+                self._current_session_id = str(uuid7())
+        if has_active_job:
+            if history_action == "finished":
+                self._finished_in_history = True
+            self._active_job_id = job_id or self._active_job_id
+            job_id = self._active_job_id
+        elif self._current_session_id:
+            self._finished_in_history = False
+            job_id = self._active_job_id or job_id
+            self._retired_job_id = job_id or self._retired_job_id
+            self._active_job_id = None
+            self._current_session_id = None
+        session_id = self._current_session_id
 
         # Use file-relative progress if metadata available, otherwise fallback
         # Check if filename matches current metadata (new job may not have metadata yet)
@@ -229,62 +268,6 @@ class PrintSessionTracker:
             timelapse_paused=timelapse_paused,
             message=message,
         )
-
-    def _resolve_session_id(
-        self,
-        *,
-        history_id: Optional[str],
-        filename: Optional[str],
-        job_id: Optional[str],
-        has_active_job: bool,
-    ) -> Optional[str]:
-        """Resolve session ID based on active job state.
-
-        Key behavior: session_id is None when no active job exists.
-        This ensures UI clears job info when print ends (fixes stale job display).
-        """
-        # Clear session when job ends
-        if not has_active_job:
-            self._current_session_id = None
-            return None
-
-        # Generate new session ID if needed
-        if history_id:
-            new_id = f"history-{history_id}"
-        elif job_id:
-            new_id = f"job-{job_id}"
-        elif filename:
-            digest = hashlib.sha1(filename.encode("utf-8"), usedforsecurity=False)
-            new_id = digest.hexdigest()
-        else:
-            # Active job but no identifiers - keep existing or generate placeholder
-            return self._current_session_id
-
-        self._current_session_id = new_id
-        return self._current_session_id
-
-    def _has_active_job(
-        self,
-        *,
-        raw_state: Optional[str],
-        job_status: Optional[str],
-    ) -> bool:
-        """Determine if there's an active print job.
-
-        Aligned with Mainsail/Obico pattern:
-        - Use print_stats.state as the authoritative source
-        - Active states: printing, paused
-        - Terminal states: complete, cancelled, standby, error
-
-        Note: We do NOT use job_status from history_event to override this.
-        Instead, we query print_stats on history events (action:added/finished)
-        to ensure raw_state is always up-to-date.
-        """
-        raw = (raw_state or "").lower()
-
-        # Active states from print_stats (aligned with Mainsail/Obico)
-        active_states = {"printing", "paused"}
-        return raw in active_states
 
 
 @dataclass

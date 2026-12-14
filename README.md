@@ -195,6 +195,30 @@ snapshot_url = http://192.168.1.100:8080/snapshot
 - View discovered cameras: `curl http://localhost:7125/server/webcams/list`
 - The agent logs the discovered URL at startup (check `journalctl -u moonraker-owl`)
 
+## Recovery and live configuration
+
+The agent reports a degraded state until both telemetry and the command subscription
+are ready. A failed subscription is retried while healthy telemetry continues.
+During MQTT reconnects the agent keeps the active print and unsent events in memory.
+See the [telemetry contract](../docs/guides/telemetry-contract.md#43-events) for
+session IDs and delivery limits.
+
+Commands that require a state change finish when the printer has confirmed the state
+and the action has succeeded. Either may arrive first. A duplicate command ID replays
+the saved outcome with `skipped` set to `true`. The cache keeps up to 10,000 entries
+for up to 24 hours. Retries leave the original expiry unchanged. Local persistence is
+best effort and excludes credentials and signed links from result metadata.
+
+Cloud camera updates wait for an active capture to finish. The next capture uses the
+new camera and preprocessing settings. If preparation fails, the previous settings
+remain active and the same configuration can be fetched again. Changes to the command
+confirmation timeout apply when a command begins waiting for confirmation.
+
+Timelapse notifications and fallback polling match videos to completed prints.
+If several completed runs match, the agent logs a warning and skips the ambiguous
+upload. Each successful print starts a new five-minute polling window with its own
+file list. Repeated progress notifications cannot restart an expired window.
+
 ## Commands
 
 | Command | Description |

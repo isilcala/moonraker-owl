@@ -632,8 +632,8 @@ def test_refresh_base_config_resets_cadence_and_queues_republish():
     assert new_status.last_publish == 0.0
     assert new_status.hash is None
 
-    # Last payload snapshot must have been queued as pending
-    assert publisher._pending_payload is not None
+    # Republish from the current store without replaying raw input.
+    assert publisher._event.is_set()
     assert "sensors" in publisher._pending_channels
     assert publisher._pending_channels["sensors"].forced is True
     assert "status" in publisher._pending_channels

@@ -179,3 +179,18 @@ def test_small_capacity_persistence_matches_memory(tmp_path):
 
     persisted = json.loads(state_path.read_text(encoding="utf-8"))["entries"]
     assert len(persisted) == guard.entry_count
+
+
+def test_persisted_ack_excludes_credentials_and_signed_links(tmp_path):
+    path = tmp_path / "acks.json"
+    guard = CommandIdempotencyGuard(state_path=path)
+    url = "https://user:secret@example.com/data?X-Amz-Signature=secret"
+    guard.mark_processed(
+        "transfer", status="failed", stage="execution", error_message=f"HTTP failure {url}",
+        result={"transferId": "123", "errorMessage": f"GET {url}",
+                "details": [{"accessToken": "secret", "authorization": "Bearer secret"}]},
+    )
+    stored = path.read_text(encoding="utf-8")
+    assert "secret" not in stored
+    restored = CommandIdempotencyGuard(state_path=path).get_cached_result("transfer")
+    assert restored.result["transferId"] == "123"

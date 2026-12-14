@@ -90,6 +90,7 @@ class _InflightCommand:
     command_name: str
     message: CommandMessage
     dispatched_at: datetime
+    state_confirmed: bool = False
 
 
 @dataclass(slots=True)

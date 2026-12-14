@@ -1646,3 +1646,11 @@ def test_orchestrator_enforces_event_cadence_and_burst_limit():
     assert orchestrator.events._config.max_per_minute == 2
     assert orchestrator.events._config.burst_size == 1
     assert len(orchestrator.events.harvest()) == 1
+
+
+def test_pending_command_events_are_bounded_during_publish_failure():
+    collector = EventCollector(max_queue_size=2)
+    for item in range(3):
+        collector.record_command_state(command_id=str(item), command_type="print:pause", state="accepted")
+    assert collector.dropped_overflow_total == 1
+    assert [item["data"]["commandId"] for item in collector.drain()] == ["1", "2"]
