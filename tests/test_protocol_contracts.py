@@ -41,8 +41,8 @@ class TestCommandContractParsing:
 
         assert msg.command_id == "11111111-1111-7111-8111-111111111111"
         assert msg.command == "task:capture-image"
-        assert "captureFrameId" in msg.parameters
-        assert "presignedUploadUrl" in msg.parameters
+        assert "frameId" in msg.parameters
+        assert "uploadUrl" in msg.parameters
         assert "blobKey" in msg.parameters
 
     def test_set_rate_command_parses(self):
@@ -367,7 +367,7 @@ class TestContractValueValidation:
     def test_capture_image_ids_are_uuid(self):
         data = _load_fixture("command-capture-image.json")
         params = data["payload"]["parameters"]
-        assert _UUID_RE.match(params["captureFrameId"])
+        assert _UUID_RE.match(params["frameId"])
 
     def test_set_rate_issued_at_is_iso8601(self):
         data = _load_fixture("command-set-rate.json")
@@ -462,8 +462,8 @@ class TestBackwardCompatibility:
         data["payload"]["parameters"]["maxWidth"] = 1920
 
         msg = _parse_command(_to_bytes(data), "task:capture-image")
-        assert msg.parameters["captureFrameId"] == "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
-        assert msg.parameters["presignedUploadUrl"].startswith("https://")
+        assert msg.parameters["frameId"] == "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        assert msg.parameters["uploadUrl"].startswith("https://")
         assert msg.parameters["compressionQuality"] == 85
 
     def test_set_rate_with_extra_params_preserves_known(self):

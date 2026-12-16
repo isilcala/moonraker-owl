@@ -8,9 +8,10 @@
     "payload": {
         "command": "task:capture-image",
         "parameters": {
-            "captureFrameId": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
-            "presignedUploadUrl": "https://storage.example.com/upload?token=abc123",
-            "blobKey": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/captures/eeeeeeee/image.jpg"
+            "frameId": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+            "uploadUrl": "https://storage.example.com/upload?token=abc123",
+            "blobKey": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/captures/eeeeeeee/image.jpg",
+            "maxFileSizeBytes": 5242880
         }
     }
 }
