@@ -86,6 +86,25 @@ class ControlCommandsMixin:
             "printJobId": print_job_id,
         }
 
+    def _execute_telemetry_snapshot_refresh(self, message: CommandMessage) -> Dict[str, Any]:
+        if self._telemetry is None:
+            raise CommandProcessingError(
+                "Telemetry publisher unavailable",
+                code="sensors_unavailable",
+                command_id=message.command_id,
+            )
+
+        channel = (message.parameters or {}).get("channel")
+        if not isinstance(channel, str):
+            raise CommandProcessingError(
+                "channel parameter is required",
+                code="invalid_parameters",
+                command_id=message.command_id,
+            )
+
+        self._telemetry.request_full_snapshot(channel)
+        return {"success": True, "channel": channel}
+
     def _execute_set_telemetry_rate(self, message: CommandMessage) -> Dict[str, Any]:
         """Handle control:set-telemetry-rate command."""
         if self._telemetry is None:

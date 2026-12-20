@@ -51,6 +51,9 @@ class PrinterCommandNames:
     METADATA_SYSTEM_REFRESH = "metadata:system-refresh"
     """Trigger immediate metadata report for on-demand sensor discovery."""
 
+    TELEMETRY_SNAPSHOT_REFRESH = "sync:telemetry-snapshot"
+    """Request a complete snapshot after the cloud loses a channel's delta base."""
+
     # -------------------------------------------------------------------------
     # Heater Control Commands (user-triggered)
     # -------------------------------------------------------------------------
@@ -173,7 +176,7 @@ class PrinterCommandNames:
         SET_OUTPUT_PIN,
         SET_SPEED, SET_FLOW, SET_Z_OFFSET, RESET_Z_OFFSET,
         OBJECT_EXCLUDE, SET_TELEMETRY_RATE, METADATA_SYSTEM_REFRESH,
-        GCODE_MACRO,
+        TELEMETRY_SNAPSHOT_REFRESH, GCODE_MACRO,
         TOOLHEAD_ACTIVATE_TOOL, IDEX_SET_MODE,
     })
     """Commands dispatched via Hot Path (ADR-0039): fire-and-forget MQTT."""

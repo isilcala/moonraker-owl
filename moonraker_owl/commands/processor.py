@@ -142,6 +142,7 @@ class CommandProcessor(
             # System control
             PrinterCommandNames.SET_TELEMETRY_RATE: self._execute_set_telemetry_rate,
             PrinterCommandNames.METADATA_SYSTEM_REFRESH: self._execute_metadata_system_refresh,
+            PrinterCommandNames.TELEMETRY_SNAPSHOT_REFRESH: self._execute_telemetry_snapshot_refresh,
 
             # Heater control
             PrinterCommandNames.HEATER_SET_TARGET: self._execute_heater_set_target,

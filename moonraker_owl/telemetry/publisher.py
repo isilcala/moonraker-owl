@@ -482,6 +482,21 @@ class TelemetryPublisher:
                 self._resubscribe_task = None
             await self._cancel_background_tasks()
 
+    def request_full_snapshot(self, channel: str) -> None:
+        normalized = channel.strip().lower()
+        selectors = {
+            "status": self._orchestrator.status_selector,
+            "sensors": self._orchestrator.sensors_selector,
+            "objects": self._orchestrator.objects_selector,
+        }
+        selector = selectors.get(normalized)
+        if selector is None:
+            raise ValueError(f"Unsupported full-snapshot channel: {channel}")
+
+        selector.reset()
+        self._force_full_channels_after_reset.add(normalized)
+        self._event.set()
+
     async def request_print_state_query(self) -> None:
         """Request an immediate print_stats query to refresh state.
 
@@ -891,7 +906,16 @@ class TelemetryPublisher:
             accepted = self._publish(channel, topic, envelope, retain=False)
             if channel == "events" and accepted:
                 self._pending_events = None
-            self._force_full_channels_after_reset.discard(channel)
+            if accepted:
+                self._force_full_channels_after_reset.discard(channel)
+            elif channel in self._force_full_channels_after_reset:
+                selectors = {
+                    "status": self._orchestrator.status_selector,
+                    "sensors": self._orchestrator.sensors_selector,
+                    "objects": self._orchestrator.objects_selector,
+                }
+                selectors[channel].reset()
+                self._event.set()
 
         if deferred:
             if min_delay is not None:

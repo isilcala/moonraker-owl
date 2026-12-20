@@ -3831,3 +3831,61 @@ async def test_history_notification_survives_callback_cancellation() -> None:
         await publisher._handle_moonraker_update(history_payload)
 
     assert list(publisher._queue) == [history_payload]
+
+
+def test_request_full_snapshot_resets_and_wakes_only_requested_channel() -> None:
+    publisher = TelemetryPublisher(build_config(), FakeMoonrakerClient({}), FakeMQTTClient())
+    publisher._orchestrator.objects_selector._definitions_sent = True
+    publisher._orchestrator.objects_selector._previous_payload = {"current": "old"}
+    publisher._orchestrator.status_selector._last_emitted_at = datetime.now(timezone.utc)
+
+    publisher.request_full_snapshot("objects")
+
+    assert publisher._orchestrator.objects_selector._definitions_sent is False
+    assert publisher._orchestrator.objects_selector._previous_payload is None
+    assert publisher._orchestrator.status_selector._last_emitted_at is not None
+    assert publisher._force_full_channels_after_reset == {"objects"}
+    assert publisher._event.is_set()
+
+    with pytest.raises(ValueError, match="Unsupported full-snapshot channel"):
+        publisher.request_full_snapshot("events")
+
+
+@pytest.mark.asyncio
+async def test_failed_full_snapshot_publish_retries_with_definitions() -> None:
+    publisher = TelemetryPublisher(build_config(), FakeMoonrakerClient({}), FakeMQTTClient())
+    publisher._bootstrapped = True
+    publisher._orchestrator.store.ingest({
+        "jsonrpc": "2.0",
+        "method": "notify_status_update",
+        "params": [{
+            "exclude_object": {
+                "objects": [{"name": "part", "polygon": [[0, 0], [1, 0], [1, 1]]}],
+                "excluded_objects": [],
+                "current_object": "part",
+            }
+        }],
+    })
+    publisher.request_full_snapshot("objects")
+    attempts: list[Dict[str, Any]] = []
+
+    def publish(channel: str, topic: str, envelope: Dict[str, Any], retain: bool) -> bool:
+        if channel != "objects":
+            return True
+        attempts.append(envelope)
+        return len(attempts) > 1
+
+    publisher._publish = publish  # type: ignore[method-assign]
+    await publisher._process_batch({})
+
+    assert len(attempts) == 1
+    assert attempts[0]["kind"] == "full"
+    assert "objects" in publisher._force_full_channels_after_reset
+    assert publisher._orchestrator.objects_selector._previous_payload is None
+
+    await publisher._process_batch({})
+
+    assert len(attempts) == 2
+    assert attempts[1]["kind"] == "full"
+    assert attempts[1]["payload"]["definitions"][0]["name"] == "part"
+    assert "objects" not in publisher._force_full_channels_after_reset

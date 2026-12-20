@@ -163,6 +163,7 @@ class FakeTelemetry:
         self.applied: list[dict[str, Any]] = []
         self.extended: list[dict[str, Any]] = []
         self.next_expires_at: Optional[datetime] = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self.full_snapshot_requests: list[str] = []
         # Current state for deduplication checks
         self._current_mode = "idle"
         self._current_interval = 30.0
@@ -232,6 +233,9 @@ class FakeTelemetry:
         else:
             self._watch_window_expires = None
         return self.next_expires_at
+
+    def request_full_snapshot(self, channel: str) -> None:
+        self.full_snapshot_requests.append(channel)
 
     async def request_print_state_query(self) -> None:
         """Record that print state query was requested."""
@@ -504,6 +508,32 @@ async def test_command_processor_replays_cached_ack_for_duplicate(config):
     assert moonraker.actions == ["pause"]
 
     await processor.stop()
+
+
+@pytest.mark.asyncio
+async def test_command_processor_requests_full_telemetry_snapshot(config):
+    mqtt = FakeMQTT()
+    telemetry = FakeTelemetry()
+    processor = CommandProcessor(config, FakeMoonraker(), mqtt, telemetry=telemetry)
+    await processor.start()
+
+    try:
+        await mqtt.emit(
+            "owl/printers/device-123/commands/sync:telemetry-snapshot",
+            {
+                "$id": "cmd-full-snapshot",
+                "payload": {
+                    "command": "sync:telemetry-snapshot",
+                    "parameters": {"channel": "objects"},
+                },
+            },
+        )
+
+        assert telemetry.full_snapshot_requests == ["objects"]
+        completed = [r for r in telemetry.records if r["state"] == "completed"]
+        assert completed[-1]["command_type"] == "sync:telemetry-snapshot"
+    finally:
+        await processor.stop()
 
 
 @pytest.mark.asyncio
