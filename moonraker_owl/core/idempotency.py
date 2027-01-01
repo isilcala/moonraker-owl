@@ -117,6 +117,7 @@ class CommandIdempotencyGuard:
         self._max_entries = max_entries
         self._cleanup_interval = cleanup_interval
         self._operation_count = 0
+        self._healthy = True
         self._state_path = state_path
         if state_path is not None:
             self._load_from_disk()
@@ -146,6 +147,13 @@ class CommandIdempotencyGuard:
 
         return True
 
+    def reserve_intervention(self, command_id: str) -> None:
+        """Before touching hardware, make any crash replay an uncertain outcome."""
+        if self._state_path is None or not self._healthy:
+            raise OSError("Sentinel idempotency storage unavailable")
+        self.mark_processed(command_id, status="failed", stage="execution",
+                            error_code="execution_unknown", durable=True)
+
     def mark_processed(
         self,
         command_id: str,
@@ -155,6 +163,7 @@ class CommandIdempotencyGuard:
         error_code: Optional[str] = None,
         error_message: Optional[str] = None,
         result: Optional[Dict[str, Any]] = None,
+        durable: bool = False,
     ) -> None:
         """Save the terminal ACK before handoff to MQTT."""
         # Check if we need cleanup before adding
@@ -181,7 +190,7 @@ class CommandIdempotencyGuard:
         # recent entry, which falls back to re-execution — same as
         # the pre-A-08 behaviour, so this is safe.
         if self._state_path is not None:
-            self._save_to_disk()
+            self._save_to_disk(durable=durable)
 
     def get_cached_result(self, command_id: str) -> Optional[ProcessedCommand]:
         """
@@ -269,6 +278,7 @@ class CommandIdempotencyGuard:
             raw = path.read_text(encoding="utf-8")
             payload = json.loads(raw) if raw.strip() else {}
         except (OSError, ValueError) as exc:
+            self._healthy = False
             LOGGER.warning(
                 "Failed to read idempotency state from %s (%s); starting empty.",
                 path,
@@ -278,6 +288,7 @@ class CommandIdempotencyGuard:
 
         entries = payload.get("entries") if isinstance(payload, dict) else None
         if not isinstance(entries, list):
+            self._healthy = False
             return
 
         cutoff = datetime.now(timezone.utc) - self._ttl
@@ -285,6 +296,7 @@ class CommandIdempotencyGuard:
         dropped = 0
         for item in entries:
             if not isinstance(item, dict):
+                self._healthy = False
                 continue
             try:
                 processed_at = datetime.fromisoformat(item["processed_at"])
@@ -294,6 +306,7 @@ class CommandIdempotencyGuard:
                 status = str(item["status"])
                 stage = str(item["stage"])
             except (KeyError, ValueError, TypeError):
+                self._healthy = False
                 dropped += 1
                 continue
             if processed_at < cutoff:
@@ -317,7 +330,7 @@ class CommandIdempotencyGuard:
                 dropped,
             )
 
-    def _save_to_disk(self) -> None:
+    def _save_to_disk(self, *, durable: bool = False) -> None:
         """Atomically persist the processed map; non-fatal on errors."""
         path = self._state_path
         if path is None:
@@ -357,8 +370,15 @@ class CommandIdempotencyGuard:
                     try:
                         os.fsync(handle.fileno())
                     except OSError:
-                        pass
+                        if durable:
+                            raise
                 tmp_path.replace(path)
+                if durable and os.name == "posix":
+                    directory = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
                 try:
                     os.chmod(path, 0o600)
                 except OSError:
@@ -371,6 +391,8 @@ class CommandIdempotencyGuard:
                         tmp_path.unlink()
                 raise
         except OSError as exc:
+            if durable:
+                raise
             # Persistence is best-effort; an I/O failure must not break
             # command processing. Log once at warning level.
             LOGGER.warning(

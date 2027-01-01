@@ -110,6 +110,7 @@ class TelemetryOrchestrator:
         self._last_print_state: Optional[str] = None
         self._last_filename: Optional[str] = None
         self._last_active_extruder: Optional[str] = None  # Track active tool for toolchange events
+        self._printing_since: Optional[datetime] = None
         self._last_session_id: Optional[str] = None  # Track session for new-job detection
         self._last_job_status: Optional[str] = None  # Track job_status for terminal events
         self._terminal_event_emitted: bool = False  # Prevent duplicate terminal events
@@ -243,6 +244,7 @@ class TelemetryOrchestrator:
             # Compute session to get session_id and job_status
             session = self.session_tracker.compute(self.store)
             self._last_session_id = session.session_id
+            self._printing_since = self._clock() if self._last_print_state == "printing" else None
             self._last_job_status = (
                 session.job_status.lower()
                 if isinstance(session.job_status, str)
@@ -272,6 +274,7 @@ class TelemetryOrchestrator:
             self._last_filename = None
             self._last_active_extruder = None
             self._last_session_id = None
+            self._printing_since = None
             self._last_job_status = None
             self._terminal_event_emitted = False
             self._last_moonraker_job_id = None
@@ -309,6 +312,17 @@ class TelemetryOrchestrator:
         if self._terminal_event_emitted or self._last_print_state not in ("printing", "paused"):
             return None
         return self._last_session_id
+
+    def matches_intervention(self, params: dict, captured_at: Optional[datetime] = None) -> bool:
+        if not self.active_session_id or self.active_session_id != params.get("agentSessionId"):
+            return False
+        history_id = params.get("moonrakerJobId")
+        if history_id and history_id != self._last_moonraker_job_id:
+            return False
+        if captured_at is None:
+            return self._last_print_state == "paused"
+        return (self._last_print_state == "printing" and self._printing_since is not None
+                and captured_at >= self._printing_since)
 
     def set_sensors_mode(
         self, *, mode: str, interval_seconds: float, watch_window_expires: Optional[datetime]
@@ -610,6 +624,10 @@ class TelemetryOrchestrator:
         session = self.session_tracker.compute(self.store)
         if self.store.print_filename:
             self._last_filename = self.store.print_filename
+        if current != "printing":
+            self._printing_since = None
+        elif previous != current or session.session_id != self._last_session_id:
+            self._printing_since = self._clock()
         if session.session_id and session.session_id != self._last_session_id:
             if self._terminal_event_emitted and session.history_action == "added":
                 previous = None

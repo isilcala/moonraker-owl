@@ -8,6 +8,7 @@ import json
 import logging
 import random
 import time
+from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 from urllib.parse import urlparse, urlunparse
 
@@ -62,11 +63,17 @@ class MoonrakerClient(PrinterAdapter):
         self._rpc_id_lock = asyncio.Lock()
         self._active_ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._ws_connected = False
+        self._connected_since = None
         self._closed = False
         self._consecutive_failures = 0
         self._poll_failures_total = 0
         self._outage_started_at: Optional[float] = None
         self._outage_alerted = False
+
+    @property
+    def connected_since(self) -> Optional[datetime]:
+        """Start of uninterrupted WebSocket observation, or None while disconnected."""
+        return self._connected_since
 
     @property
     def is_connected(self) -> bool:
@@ -153,6 +160,7 @@ class MoonrakerClient(PrinterAdapter):
 
         self._closed = True
         self._ws_connected = False
+        self._connected_since = None
         self._callbacks.clear()
         self._stop_event.set()
 
@@ -842,6 +850,8 @@ class MoonrakerClient(PrinterAdapter):
                                 raise ws.exception() or RuntimeError("Websocket error")
                     finally:
                         self._active_ws = None
+                        self._ws_connected = False
+                        self._connected_since = None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # pragma: no cover - defensive net handling
@@ -873,6 +883,7 @@ class MoonrakerClient(PrinterAdapter):
                 elapsed,
             )
         self._ws_connected = True
+        self._connected_since = datetime.now(timezone.utc)
         self._consecutive_failures = 0
         self._outage_started_at = None
         self._outage_alerted = False
@@ -881,6 +892,7 @@ class MoonrakerClient(PrinterAdapter):
         """Record a websocket failure and escalate to CRITICAL on a sustained outage."""
 
         self._ws_connected = False
+        self._connected_since = None
         self._consecutive_failures += 1
         self._poll_failures_total += 1
         if self._outage_started_at is None:

@@ -99,6 +99,8 @@ class CommandProcessor(
         self._command_subscription = f"{self._command_topic_prefix}/#"
         self._handler_registered = False
         self._inflight: Dict[str, _InflightCommand] = {}
+        self._control_lock = asyncio.Lock()
+        self._acting_interventions: set[str] = set()
 
         # Idempotency guard for duplicate command detection (ADR-0013 Appendix D)
         # Uses TTL-based expiration instead of fixed-size history.
@@ -378,11 +380,9 @@ class CommandProcessor(
                 )
             return
 
-        if await self._replay_duplicate(command_name, message.command_id):
-            return
-
         if message.command_id in self._inflight:
-            # Duplicate delivery while still processing - ignore
+            return
+        if await self._replay_duplicate(command_name, message.command_id):
             return
 
         self._begin_inflight(command_name, message)
@@ -397,7 +397,11 @@ class CommandProcessor(
             )
             self._record_command_state(message, "accepted")
 
-            details = await self._execute(message)
+            if message.command in COMMAND_EXPECTED_STATES:
+                async with self._control_lock:
+                    details = await self._execute(message)
+            else:
+                details = await self._execute(message)
         except CommandProcessingError as exc:
             if message.command_id not in self._inflight:
                 return
@@ -451,7 +455,7 @@ class CommandProcessor(
             tracked = self._inflight.get(message.command_id)
             if tracked is None:
                 return  # abandoned while awaiting the action
-            if expected_state and not tracked.state_confirmed:
+            if expected_state and not (tracked.state_confirmed and self._matches_confirmation(message)):
                 # The HTTP call succeeded, but telemetry has not confirmed it yet.
                 self._begin_pending_state(command_name, message, expected_state)
                 LOGGER.debug(
@@ -499,6 +503,7 @@ class CommandProcessor(
         )
 
     def _finish_inflight(self, command_id: str) -> None:
+        self._acting_interventions.discard(command_id)
         self._inflight.pop(command_id, None)
 
     def _begin_pending_state(
@@ -531,12 +536,13 @@ class CommandProcessor(
         # The websocket can beat either the action response or its follow-up
         # state query. Remember that edge without publishing a premature ACK.
         for tracked in self._inflight.values():
-            if COMMAND_EXPECTED_STATES.get(tracked.message.command) == normalized_state:
+            if (COMMAND_EXPECTED_STATES.get(tracked.message.command) == normalized_state
+                    and self._matches_confirmation(tracked.message)):
                 tracked.state_confirmed = True
         completed_ids: list[str] = []
 
         for cmd_id, pending in self._pending_state_commands.items():
-            if pending.expected_state == normalized_state:
+            if pending.expected_state == normalized_state and self._matches_confirmation(pending.message):
                 completed_ids.append(cmd_id)
                 LOGGER.debug(
                     "Command %s: state -> '%s'",
@@ -698,6 +704,7 @@ class CommandProcessor(
         # once so a disconnect cannot publish two terminal ACKs for one ID.
         commands = {**self._inflight, **self._pending_state_commands}
         self._inflight.clear()
+        self._acting_interventions.clear()
         self._pending_state_commands.clear()
         for command_id, tracked in commands.items():
             try:
@@ -750,6 +757,34 @@ class CommandProcessor(
             result = await result
         return result
 
+    def _matches_confirmation(self, message: CommandMessage) -> bool:
+        if message.parameters.get("source") != "sentinel":
+            return True
+        return (message.command_id in self._acting_interventions and self._telemetry is not None
+                and self._telemetry.confirms_intervention(message.parameters))
+
+    async def _guard_intervention(self, message: CommandMessage) -> None:
+        params = message.parameters
+        try:
+            captured = datetime.fromisoformat(params["capturedAt"])
+            expires = datetime.fromisoformat(params["expiresAt"])
+            if (not params.get("printJobId") or not self._telemetry or
+                    not captured <= datetime.now(timezone.utc) < expires or
+                    not await self._telemetry.validate_intervention(params, captured) or
+                    message.command_id not in self._inflight or datetime.now(timezone.utc) >= expires):
+                raise ValueError("stale intervention")
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise CommandProcessingError("Unverified Sentinel target", code="stale_session",
+                                         command_id=message.command_id) from exc
+        try:
+            self._idempotency.reserve_intervention(message.command_id)
+        except OSError as exc:
+            raise CommandProcessingError("No durable reservation", code="reservation_failed",
+                                         command_id=message.command_id) from exc
+        if datetime.now(timezone.utc) >= expires:
+            raise CommandProcessingError("Expired intervention", code="expired", command_id=message.command_id)
+        self._acting_interventions.add(message.command_id)
+
     async def _execute_print_action(
         self, message: CommandMessage, action: str
     ) -> Dict[str, Any]:
@@ -759,6 +794,8 @@ class CommandProcessor(
         commands, so we actively trigger an immediate print_stats query
         to ensure the orchestrator observes the transition.
         """
+        if action == "pause" and message.parameters.get("source") == "sentinel":
+            await self._guard_intervention(message)
         try:
             await self._moonraker.execute_print_action(action)
         except ValueError as exc:

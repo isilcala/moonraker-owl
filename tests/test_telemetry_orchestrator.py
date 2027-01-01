@@ -1251,3 +1251,35 @@ def test_full_reset_still_clears_pending_events() -> None:
     orchestrator.reset()
 
     assert orchestrator.events.harvest() == []
+
+
+@pytest.mark.asyncio
+async def test_intervention_requires_continuous_observation_and_current_run(baseline_snapshot: dict) -> None:
+    from unittest.mock import AsyncMock, Mock
+    from moonraker_owl.telemetry.publisher import TelemetryPublisher
+
+    start = datetime.now(timezone.utc)
+    current = start
+    tracker = TelemetryOrchestrator(clock=lambda: current)
+    tracker.ingest(baseline_snapshot)
+    captured = start + timedelta(seconds=5)
+    params = {"agentSessionId": tracker.active_session_id, "capturedAt": captured.isoformat()}
+    assert params["agentSessionId"]
+    publisher = TelemetryPublisher.__new__(TelemetryPublisher)
+    publisher._orchestrator = tracker
+    source = publisher._source = Mock(connected_since=start)
+    source.fetch_printer_state = AsyncMock(return_value=baseline_snapshot)
+    assert await publisher.validate_intervention(params, captured)
+    assert not await publisher.validate_intervention({**params, "agentSessionId": "different"}, captured)
+    source.connected_since = None
+    assert not await publisher.validate_intervention(params, captured)
+    source.connected_since = captured + timedelta(seconds=1)
+    assert not await publisher.validate_intervention(params, captured)
+    source.connected_since = start
+    current = captured + timedelta(seconds=2)
+    tracker.ingest({"result": {"status": {"print_stats": {"state": "paused"}}}})
+    assert publisher.confirms_intervention(params)
+    current += timedelta(seconds=3)
+    tracker.ingest(baseline_snapshot)
+    assert not await publisher.validate_intervention(params, captured)
+    assert await publisher.validate_intervention(params, current + timedelta(seconds=1))

@@ -497,6 +497,28 @@ class TelemetryPublisher:
         self._force_full_channels_after_reset.add(normalized)
         self._event.set()
 
+    def _observed_since_capture(self, captured_at: datetime) -> bool:
+        since = getattr(self._source, "connected_since", None)
+        return isinstance(since, datetime) and since <= captured_at
+
+    def confirms_intervention(self, params: dict) -> bool:
+        return (self._observed_since_capture(datetime.fromisoformat(params["capturedAt"]))
+                and self._orchestrator.matches_intervention(params))
+
+    async def validate_intervention(self, params: dict, captured_at: datetime) -> bool:
+        if (not self._observed_since_capture(captured_at) or
+                not self._orchestrator.matches_intervention(params, captured_at)):
+            return False
+        if params.get("moonrakerJobId"):
+            job = await self._source.fetch_most_recent_job()
+            if (not job or job.get("job_id") != params["moonrakerJobId"] or job.get("end_time")
+                    or job.get("status") not in {"in_progress", "printing"}):
+                return False
+        snapshot = await self._source.fetch_printer_state({"print_stats": None})
+        stats = snapshot.get("result", snapshot).get("status", snapshot).get("print_stats", {})
+        return (stats.get("state") == "printing" and self._observed_since_capture(captured_at)
+                and self._orchestrator.matches_intervention(params, captured_at))
+
     async def request_print_state_query(self) -> None:
         """Request an immediate print_stats query to refresh state.
 

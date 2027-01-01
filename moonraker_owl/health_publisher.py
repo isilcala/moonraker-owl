@@ -217,6 +217,7 @@ class HealthPublisher:
         return {
             "uptimeSeconds": max(0.0, self._clock() - self._started_at),
             "agentVersion": __version__,
+            "sentinelSessionGuard": True,
             "mqtt": self._mqtt_metrics(),
             "counters": self._counter_metrics(),
             "network": self._network_metrics(network_sample),

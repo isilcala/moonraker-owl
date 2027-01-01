@@ -8,8 +8,6 @@ import logging
 import os
 import tempfile
 import time as _time
-from datetime import datetime as dt
-from datetime import timezone
 from typing import Any, Dict
 
 from ..types import CommandMessage, CommandProcessingError
@@ -202,7 +200,7 @@ class TaskCommandsMixin:
 
         image_data = capture_result.image_data
         content_type = capture_result.content_type or "image/jpeg"
-        captured_at = capture_result.captured_at or dt.now(timezone.utc)
+        captured_at = capture_result.captured_at
 
         # Preprocess image (resize/compress) if preprocessor is available
         original_size_bytes = len(image_data) if image_data else 0
@@ -254,7 +252,7 @@ class TaskCommandsMixin:
             response: Dict[str, Any] = {
                 "success": True,
                 "frameId": frame_id,
-                "capturedAt": captured_at.isoformat(),
+                "capturedAt": captured_at.isoformat() if captured_at else None,
                 "fileSizeBytes": result.file_size_bytes,
             }
             if was_resized:

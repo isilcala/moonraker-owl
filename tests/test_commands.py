@@ -2834,3 +2834,57 @@ async def test_non_object_command_payload_returns_invalid_payload(config, raw):
     assert ack["payload"]["status"] == "failed"
     assert ack["payload"]["reason"]["code"] == "invalid_payload"
     await processor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["expired", "wrong_session", "disk_failure", "uncertain", "confirmed"])
+async def test_sentinel_pause_is_guarded_and_replay_safe(config, tmp_path, scenario):
+    from unittest.mock import AsyncMock, Mock
+    from moonraker_owl.core.idempotency import CommandIdempotencyGuard
+
+    client = FakeMoonraker()
+    mqtt = FakeMQTT()
+    telemetry = Mock()
+    telemetry.request_print_state_query = AsyncMock()
+    telemetry.validate_intervention = AsyncMock(return_value=scenario != "wrong_session")
+    telemetry.confirms_intervention.return_value = False
+    processor = CommandProcessor(config, client, mqtt, telemetry=telemetry)
+    path = tmp_path / "commands.json"
+    if scenario == "uncertain":
+        CommandIdempotencyGuard(state_path=path).reserve_intervention("auto-1")
+    if scenario == "disk_failure":
+        path = None
+    processor._idempotency = CommandIdempotencyGuard(state_path=path)
+    await processor.start()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "$id": "auto-1",
+        "payload": {
+            "command": "print:pause",
+            "parameters": {
+                "source": "sentinel", "agentSessionId": "run-a", "printJobId": "job-a",
+                "capturedAt": (now - timedelta(seconds=5)).isoformat(),
+                "expiresAt": (now + timedelta(seconds=-1 if scenario == "expired" else 30)).isoformat(),
+            },
+        },
+    }
+    topic = "owl/printers/device-123/commands/print:pause"
+    try:
+        await mqtt.emit(topic, payload)
+        await mqtt.emit(topic, payload)
+        if scenario == "confirmed":
+            processor.on_print_state_changed("paused")
+            await asyncio.sleep(0)
+            assert processor.pending_state_count == 1
+            telemetry.confirms_intervention.return_value = True
+            processor.on_print_state_changed("paused")
+            await asyncio.sleep(0.05)
+            processor._idempotency = CommandIdempotencyGuard(state_path=path)
+            await mqtt.emit(topic, payload)
+            assert client.actions == ["pause"]
+            assert json.loads(mqtt.published[-1][1])["payload"]["status"] == "completed"
+        else:
+            assert client.actions == []
+            assert json.loads(mqtt.published[-1][1])["payload"]["status"] == "failed"
+    finally:
+        await processor.stop()
